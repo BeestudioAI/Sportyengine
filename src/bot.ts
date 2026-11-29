@@ -43,7 +43,6 @@ export function setupBot(): Telegraf {
     }
 
     const wallet = user.wallets[0];
-    const balanceNum = Number(user.balance);
     const stakeNum = Number(user.stake);
     const sessionActive = wallet && wallet.encryptedPin && wallet.encryptedPin.length > 20;
 
@@ -61,11 +60,10 @@ export function setupBot(): Telegraf {
     }
 
     const text = 
-      `⚽ *SportyBet Auto-Bet Engine Dashboard*\n\n` +
+      `⚽ *Road To Milli - SportyBet Auto-Bet Engine*\n\n` +
       `👤 User: *@${user.username || telegramId}*\n` +
       `💎 Pass Status: *${passStatus}*\n` +
-      `💰 Wallet Balance: *₦${balanceNum.toFixed(2)}*\n` +
-      `🎯 Default Stake: *₦${stakeNum.toFixed(2)}*\n` +
+      `🎯 Default Stake: *₦${stakeNum.toFixed(2)}* per bet\n` +
       `📱 SportyBet Phone: *${wallet?.phone || 'Not Linked'}*\n` +
       `🔑 Session Status: *${sessionActive ? '🟢 Active' : '🔴 Missing / Expired'}*\n` +
       `📡 Followed Handles: *${user.subscriptions.length}*\n` +
@@ -73,11 +71,11 @@ export function setupBot(): Telegraf {
       `🟢 Engine Status: *Active & Polling*\n`;
 
     const keyboardRows = [
-      [Markup.button.callback('💎 Subscribe (₦1k/30d)', 'cb:subscribe'), Markup.button.callback('💰 Deposit', 'cb:deposit')],
+      [Markup.button.callback('💎 Subscribe / Renew (₦1k/30d)', 'cb:subscribe')],
       [Markup.button.callback('🎯 Set Stake', 'cb:stake'), Markup.button.callback('📡 Handles', 'cb:handles')],
       [Markup.button.callback('➕ Follow Handle', 'cb:follow'), Markup.button.callback('📱 Link Phone', 'cb:wallet')],
       [Markup.button.callback('🔑 Update Session', 'cb:session'), Markup.button.callback('🧪 Test Code', 'cb:testbet')],
-      [Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
+      [Markup.button.callback('❓ Help & Guide', 'cb:help'), Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
     ];
 
     if (userIsAdmin) {
@@ -138,54 +136,6 @@ export function setupBot(): Telegraf {
       return ctx.reply(
         `📢 *Broadcast Complete*\n\nSuccessfully sent to *${sentCount}* users (Failed: ${failCount}).`,
         Markup.inlineKeyboard([[Markup.button.callback('🛡️ Admin Home', 'cb:admin:home')]])
-      );
-    }
-
-    if (state === 'waiting_deposit_amount') {
-      await redis.del(stateKey);
-      const amount = parseFloat(text);
-      if (!amount || amount < 100) {
-        return ctx.reply('❌ Minimum deposit amount is ₦100. Please try again or click Menu.', Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]));
-      }
-
-      const reference = `DEP_${user.id}_${Date.now()}`;
-      await prisma.transaction.create({
-        data: { userId: user.id, amount, reference, status: 'PENDING', gateway: 'paystack' }
-      });
-
-      let paystackUrl = `https://checkout.paystack.com/pay/${reference}`;
-      try {
-        const response = await fetch('https://api.paystack.co/transaction/initialize', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${CONFIG.paystackSecretKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            email: `user_${telegramId}@sportyengine.com`,
-            amount: Math.round(amount * 100),
-            reference,
-            callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback'
-          })
-        });
-        const data = await response.json() as any;
-        if (data && data.status && data.data && data.data.authorization_url) {
-          paystackUrl = data.data.authorization_url;
-        }
-      } catch (err) {}
-
-      return ctx.reply(
-        `💳 *Deposit Checkout Generated*\n\n` +
-        `Amount: *₦${amount.toFixed(2)}*\n` +
-        `Reference: \`${reference}\`\n\n` +
-        `Click the secure button below to complete payment via Paystack:`,
-        {
-          parse_mode: 'Markdown',
-          ...Markup.inlineKeyboard([
-            [Markup.button.url('🌐 Pay with Paystack', paystackUrl)],
-            [Markup.button.callback('🏠 Main Menu', 'cb:menu')]
-          ])
-        }
       );
     }
 
@@ -518,6 +468,29 @@ export function setupBot(): Telegraf {
       return renderDashboard(ctx, telegramId, true);
     }
 
+    if (data === 'cb:help') {
+      return ctx.editMessageText(
+        `❓ *Road To Milli - Help & Guide*\n\n` +
+        `Welcome to *Road To Milli*, the ultimate multi-user automated SportyBet betting engine!\n\n` +
+        `1️⃣ *How It Works:*\n` +
+        `The engine monitors followed X (Twitter) tipster handles in real-time for SportyBet booking codes and automatically places bets on your behalf.\n\n` +
+        `2️⃣ *Two Separate Things (Important):*\n` +
+        `• *Bot Subscription Pass:* Costs *₦1,000 / 30 days* (default) and unlocks automated betting access on the bot.\n` +
+        `• *SportyBet Account & Stake:* Your actual bet stakes (set via *Default Stake* at *₦10–₦200* per bet) are placed using your own SportyBet NG account balance. Bet stakes are *never* deducted from your subscription pass.\n\n` +
+        `3️⃣ *Getting Started Guide:*\n` +
+        `• *Link Phone:* Connect your SportyBet registered phone number.\n` +
+        `• *Update Session:* Provide your live \`SPORTY_SESSION_COOKIE\` from browser devtools to authenticate automated bets.\n` +
+        `• *Follow Handles:* Add X tipster handles (e.g. \`39billion\`).\n` +
+        `• *Set Stake:* Choose your preferred stake amount (₦10–₦200).\n` +
+        `• *Subscribe / Renew:* Keep your 30-day pass active.\n\n` +
+        `_Note: Current subscription pricing (₦1,000 / 30 days) is subject to change in the future._`,
+        {
+          parse_mode: 'Markdown',
+          ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Menu', 'cb:menu')]])
+        }
+      ).catch(() => {});
+    }
+
     if (data === 'cb:subscribe') {
       const amount = 1000;
       const reference = `SUB_${user.id}_${Date.now()}`;
@@ -550,78 +523,12 @@ export function setupBot(): Telegraf {
       return ctx.editMessageText(
         `💎 *Monthly Pass Checkout (₦1,000 / 30 Days)*\n\n` +
         `Reference: \`${reference}\`\n\n` +
-        `Click below to subscribe or renew your 30-day automated betting pass via Paystack:`,
+        `Click below to subscribe or renew your 30-day automated betting pass via Paystack:\n\n` +
+        `_Note: Current subscription pricing (₦1,000 / 30 days) is subject to change in the future._`,
         {
           parse_mode: 'Markdown',
           ...Markup.inlineKeyboard([
             [Markup.button.url('🌐 Pay ₦1,000 via Paystack', paystackUrl)],
-            [Markup.button.callback('⬅️ Back to Menu', 'cb:menu')]
-          ])
-        }
-      ).catch(() => {});
-    }
-
-    if (data === 'cb:deposit') {
-      return ctx.editMessageText(
-        `💰 *Choose Deposit Amount*\n\nSelect a quick amount or click custom:`,
-        {
-          parse_mode: 'Markdown',
-          ...Markup.inlineKeyboard([
-            [Markup.button.callback('₦100', 'cb:dep:100'), Markup.button.callback('₦500', 'cb:dep:500')],
-            [Markup.button.callback('₦1,000', 'cb:dep:1000'), Markup.button.callback('₦2,000', 'cb:dep:2000')],
-            [Markup.button.callback('✏️ Custom Amount', 'cb:dep:custom')],
-            [Markup.button.callback('⬅️ Back to Menu', 'cb:menu')]
-          ])
-        }
-      ).catch(() => {});
-    }
-
-    if (data.startsWith('cb:dep:')) {
-      const val = data.split(':')[2];
-      if (val === 'custom') {
-        await redis.set(`ui_state:${telegramId}`, 'waiting_deposit_amount', 'EX', 300);
-        return ctx.editMessageText(
-          `✏️ *Enter Custom Deposit Amount*\n\nPlease reply with the amount in Naira (e.g. \`2500\`):`,
-          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cb:menu')]]) }
-        ).catch(() => {});
-      }
-
-      const amount = parseFloat(val);
-      const reference = `DEP_${user.id}_${Date.now()}`;
-      await prisma.transaction.create({
-        data: { userId: user.id, amount, reference, status: 'PENDING', gateway: 'paystack' }
-      });
-
-      let paystackUrl = `https://checkout.paystack.com/pay/${reference}`;
-      try {
-        const response = await fetch('https://api.paystack.co/transaction/initialize', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${CONFIG.paystackSecretKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            email: `user_${telegramId}@sportyengine.com`,
-            amount: Math.round(amount * 100),
-            reference,
-            callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback'
-          })
-        });
-        const resData = await response.json() as any;
-        if (resData && resData.status && resData.data && resData.data.authorization_url) {
-          paystackUrl = resData.data.authorization_url;
-        }
-      } catch (err) {}
-
-      return ctx.editMessageText(
-        `💳 *Deposit Checkout Generated*\n\n` +
-        `Amount: *₦${amount.toFixed(2)}*\n` +
-        `Reference: \`${reference}\`\n\n` +
-        `Click the secure button below to complete payment via Paystack:`,
-        {
-          parse_mode: 'Markdown',
-          ...Markup.inlineKeyboard([
-            [Markup.button.url('🌐 Pay with Paystack', paystackUrl)],
             [Markup.button.callback('⬅️ Back to Menu', 'cb:menu')]
           ])
         }
@@ -762,6 +669,26 @@ export function setupBot(): Telegraf {
     return renderDashboard(ctx, telegramId, false);
   });
 
+  bot.command('help', async (ctx) => {
+    return ctx.reply(
+      `❓ *Road To Milli - Help & Guide*\n\n` +
+      `Welcome to *Road To Milli*, the ultimate multi-user automated SportyBet betting engine!\n\n` +
+      `1️⃣ *How It Works:*\n` +
+      `The engine monitors followed X (Twitter) tipster handles in real-time for SportyBet booking codes and automatically places bets on your behalf.\n\n` +
+      `2️⃣ *Two Separate Things (Important):*\n` +
+      `• *Bot Subscription Pass:* Costs *₦1,000 / 30 days* (default) and unlocks automated betting access on the bot.\n` +
+      `• *SportyBet Account & Stake:* Your actual bet stakes (set via *Default Stake* at *₦10–₦200* per bet) are placed using your own SportyBet NG account balance. Bet stakes are *never* deducted from your subscription pass.\n\n` +
+      `3️⃣ *Getting Started Guide:*\n` +
+      `• *Link Phone:* Connect your SportyBet registered phone number.\n` +
+      `• *Update Session:* Provide your live \`SPORTY_SESSION_COOKIE\` from browser devtools to authenticate automated bets.\n` +
+      `• *Follow Handles:* Add X tipster handles (e.g. \`39billion\`).\n` +
+      `• *Set Stake:* Choose your preferred stake amount (₦10–₦200).\n` +
+      `• *Subscribe / Renew:* Keep your 30-day pass active.\n\n` +
+      `_Note: Current subscription pricing (₦1,000 / 30 days) is subject to change in the future._`,
+      { parse_mode: 'Markdown' }
+    );
+  });
+
   bot.command('subscribe', async (ctx) => {
     const telegramId = ctx.from.id.toString();
     const user = await prisma.user.findUnique({ where: { telegramId } });
@@ -798,7 +725,8 @@ export function setupBot(): Telegraf {
     await ctx.reply(
       `💎 *Monthly Pass Subscription (₦1,000 / 30 Days)*\n\n` +
       `Reference: \`${reference}\`\n\n` +
-      `Click below to subscribe or renew securely:`,
+      `Click below to subscribe or renew securely:\n\n` +
+      `_Note: Current subscription pricing (₦1,000 / 30 days) is subject to change in the future._`,
       {
         parse_mode: 'Markdown',
         ...Markup.inlineKeyboard([[Markup.button.url('🌐 Pay ₦1,000 via Paystack', paystackUrl)]])
@@ -844,15 +772,12 @@ export function setupBot(): Telegraf {
   bot.command('deposit', async (ctx) => {
     const telegramId = ctx.from.id.toString();
     const args = ctx.message.text.split(' ').slice(1);
-    const amount = parseFloat(args[0]);
-    if (!amount || amount < 100) {
-      return ctx.reply('❌ Usage: `/deposit <amount>` (Minimum ₦100)', { parse_mode: 'Markdown' });
-    }
+    const amount = parseFloat(args[0]) || 1000;
 
     const user = await prisma.user.findUnique({ where: { telegramId } });
     if (!user) return ctx.reply('❌ Please start the bot first with /start');
 
-    const reference = `DEP_${user.id}_${Date.now()}`;
+    const reference = `SUB_${user.id}_${Date.now()}`;
     await prisma.transaction.create({
       data: { userId: user.id, amount, reference, status: 'PENDING', gateway: 'paystack' }
     });
@@ -869,25 +794,24 @@ export function setupBot(): Telegraf {
           email: `user_${telegramId}@sportyengine.com`,
           amount: Math.round(amount * 100),
           reference,
-          callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback'
+          callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback',
+          metadata: { telegramId, plan: 'MONTHLY_1000', days: 30 }
         })
       });
       const data = await response.json() as any;
       if (data && data.status && data.data && data.data.authorization_url) {
         paystackUrl = data.data.authorization_url;
       }
-    } catch (err) {
-      console.error('[Paystack] Initialization error:', err);
-    }
+    } catch (err) {}
 
     await ctx.reply(
-      `💳 *Paystack Deposit Initialized*\n\n` +
-      `Amount: *₦${amount.toFixed(2)}*\n` +
+      `💎 *Monthly Pass Subscription (₦1,000 / 30 Days)*\n\n` +
       `Reference: \`${reference}\`\n\n` +
-      `Click below to complete your payment securely:`,
+      `Click below to subscribe or renew securely:\n\n` +
+      `_Note: Current subscription pricing (₦1,000 / 30 days) is subject to change in the future._`,
       {
         parse_mode: 'Markdown',
-        ...Markup.inlineKeyboard([[Markup.button.url('🌐 Pay Now', paystackUrl)]])
+        ...Markup.inlineKeyboard([[Markup.button.url('🌐 Pay ₦1,000 via Paystack', paystackUrl)]])
       }
     );
   });
