@@ -3,7 +3,7 @@ import cors from 'cors';
 import { CONFIG, prisma } from './config.js';
 import { setupBot } from './bot.js';
 import { paystackService } from './services/paystackService.js';
-import { setupWorker, pollXHandles } from './worker.js';
+import { setupWorker, pollXHandles, pollPendingDeposits } from './worker.js';
 
 const app = express();
 app.use(cors());
@@ -19,8 +19,11 @@ if (CONFIG.telegramToken) {
 const worker = setupWorker(bot);
 console.log('[Worker] BullMQ worker initialized');
 
-// Schedule Polling every 2 minutes
+// Schedule Polling every 2 minutes for X handles
 setInterval(pollXHandles, 2 * 60 * 1000);
+
+// Schedule Polling every 20 seconds for pending Paystack deposits
+setInterval(() => pollPendingDeposits(bot), 20 * 1000);
 
 app.get('/api/health', (req, res) => {
   res.json({
@@ -30,7 +33,83 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Paystack Webhook for automated deposits
+// Paystack Callback Route for browser redirects
+app.get('/api/paystack/callback', async (req, res) => {
+  const reference = (req.query.reference || req.query.trxref) as string;
+  if (!reference) {
+    return res.send(`<html><body><h2>❌ Missing transaction reference</h2></body></html>`);
+  }
+
+  try {
+    const response = await fetch(`https://api.paystack.co/transaction/verify/${reference}`, {
+      headers: {
+        'Authorization': `Bearer ${CONFIG.paystackSecretKey}`
+      }
+    });
+    const data = await response.json() as any;
+
+    if (data && data.status && data.data && data.data.status === 'success') {
+      const amount = data.data.amount / 100;
+      const tx = await prisma.transaction.findUnique({ where: { reference } });
+      
+      if (tx && tx.status === 'PENDING') {
+        await prisma.$transaction([
+          prisma.transaction.update({
+            where: { reference },
+            data: { status: 'SUCCESS' }
+          }),
+          prisma.user.update({
+            where: { id: tx.userId },
+            data: { balance: { increment: amount } }
+          })
+        ]);
+
+        const user = await prisma.user.findUnique({ where: { id: tx.userId } });
+        if (user && user.telegramId) {
+          try {
+            await bot.telegram.sendMessage(
+              user.telegramId,
+              `✅ *Deposit Successful!*\n\n` +
+              `Amount Credited: *₦${amount.toFixed(2)}*\n` +
+              `Reference: \`${reference}\`\n` +
+              `Status: *SUCCESS*`,
+              { parse_mode: 'Markdown' }
+            );
+          } catch (e) {
+            console.error('[Telegram] Failed to send deposit success message:', e);
+          }
+        }
+      }
+
+      return res.send(`
+        <html>
+          <body style="font-family: Arial, sans-serif; text-align: center; padding-top: 50px; background: #0f172a; color: #fff;">
+            <div style="max-width: 400px; margin: auto; background: #1e293b; padding: 30px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);">
+              <h1 style="color: #22c55e;">Payment Successful! 🎉</h1>
+              <p>Your SportyEngine wallet has been credited with <strong>₦${amount.toFixed(2)}</strong>.</p>
+              <p style="color: #94a3b8; font-size: 14px;">You can now close this window and return to Telegram.</p>
+            </div>
+          </body>
+        </html>
+      `);
+    } else {
+      return res.send(`
+        <html>
+          <body style="font-family: Arial, sans-serif; text-align: center; padding-top: 50px; background: #0f172a; color: #fff;">
+            <div style="max-width: 400px; margin: auto; background: #1e293b; padding: 30px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);">
+              <h1 style="color: #ef4444;">Payment Pending or Failed ⚠️</h1>
+              <p>We could not verify your payment status yet for reference <code>${reference}</code>.</p>
+              <p style="color: #94a3b8; font-size: 14px;">If you completed the transfer, your balance will update automatically shortly.</p>
+            </div>
+          </body>
+        </html>
+      `);
+    }
+  } catch (err: any) {
+    console.error('[Paystack Callback] Error verifying transaction:', err);
+    return res.send(`<html><body style="background: #0f172a; color: #fff; text-align: center; padding-top: 50px;"><h2>⚠️ Error verifying transaction</h2><p>${err.message}</p></body></html>`);
+  }
+});
 app.post('/api/webhook/paystack', async (req, res) => {
   const signature = req.headers['x-paystack-signature'] as string;
   const rawBody = JSON.stringify(req.body);

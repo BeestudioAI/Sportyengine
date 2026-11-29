@@ -109,7 +109,8 @@ export function setupBot(): Telegraf {
         body: JSON.stringify({
           email: `user_${telegramId}@sportyengine.com`,
           amount: Math.round(amount * 100),
-          reference
+          reference,
+          callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback'
         })
       });
       const data = await response.json() as any;

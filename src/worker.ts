@@ -20,26 +20,33 @@ export function setupWorker(bot: Telegraf) {
         include: { user: { include: { wallets: true } } }
       });
 
+      if (subscriptions.length === 0) {
+        console.log(`[Worker] No active subscribers found for @${xHandle}`);
+        return;
+      }
+
+      // 2. Resolve share code first to verify odds & outcomes
+      const shareResult = await sportyApi.resolveShareCode(bookingCode);
+      if (!shareResult.success) {
+        console.log(`[Worker] Failed to resolve booking code ${bookingCode}: ${shareResult.error}`);
+        return;
+      }
+
+      const totalOdds = shareResult.totalOdds || 1.0;
+
+      // 3. Process each subscriber atomically
       for (const sub of subscriptions) {
         const user = sub.user;
-        if (!user.isActive) continue;
-
-        const wallet = user.wallets.find(w => w.isActive);
-        const stakeAmount = Number(user.stake);
+        const stakeNum = Number(user.stake);
         const balanceNum = Number(user.balance);
 
-        if (!wallet || !wallet.phone) {
-          console.log(`[Worker] User ${user.telegramId} has no linked SportyBet wallet.`);
-          continue;
-        }
-
-        if (balanceNum < stakeAmount) {
-          console.log(`[Worker] User ${user.telegramId} has insufficient balance (₦${balanceNum} < ₦${stakeAmount})`);
+        if (balanceNum < stakeNum) {
+          console.log(`[Worker] User ${user.telegramId} has insufficient balance (₦${balanceNum}) for stake (₦${stakeNum})`);
           try {
             await bot.telegram.sendMessage(
               user.telegramId,
               `⚠️ *Insufficient Wallet Balance*\n\n` +
-              `Detected booking code \`${bookingCode}\` from *@${xHandle}*, but your wallet balance is ₦${balanceNum.toFixed(2)} (Stake: ₦${stakeAmount.toFixed(2)}).\n` +
+              `Booking code \`${bookingCode}\` was detected from *@${xHandle}* (Odds: *${totalOdds.toFixed(2)}*), but your balance is ₦${balanceNum.toFixed(2)} (Stake: ₦${stakeNum.toFixed(2)}).\n\n` +
               `Please deposit funds using \`/deposit <amount>\``,
               { parse_mode: 'Markdown' }
             );
@@ -47,105 +54,91 @@ export function setupWorker(bot: Telegraf) {
           continue;
         }
 
-        // 2. Resolve share code first to verify odds & outcomes
-        const shareRes = await sportyApi.resolveShareCode(bookingCode);
-        if (!shareRes.success) {
-          console.log(`[Worker] Invalid/expired booking code ${bookingCode}: ${shareRes.error}`);
+        const wallet = user.wallets[0];
+        if (!wallet || !wallet.isActive) {
+          console.log(`[Worker] User ${user.telegramId} has no active SportyBet wallet linked.`);
           continue;
         }
 
-        const totalOdds = shareRes.totalOdds || 2.0;
-        const potentialWin = stakeAmount * totalOdds;
-
-        // 3. Execute atomic Prisma transaction: deduct balance & create pending bet
-        let placedBet: any;
+        // Execute transaction: deduct balance and record bet
         try {
-          placedBet = await prisma.$transaction(async (tx) => {
-            // Re-verify balance atomically
+          const betRecord = await prisma.$transaction(async (tx) => {
             const freshUser = await tx.user.findUnique({ where: { id: user.id } });
-            if (!freshUser || Number(freshUser.balance) < stakeAmount) {
-              throw new Error('Insufficient balance during atomic transaction');
+            if (!freshUser || Number(freshUser.balance) < stakeNum) {
+              throw new Error('Insufficient balance at transaction time');
             }
 
             // Deduct balance
             await tx.user.update({
               where: { id: user.id },
-              data: { balance: { decrement: stakeAmount } }
+              data: { balance: { decrement: stakeNum } }
             });
 
-            // Create bet record
+            // Create bet log
             return await tx.bet.create({
               data: {
                 userId: user.id,
                 bookingCode,
-                stake: stakeAmount,
-                potentialWin,
+                stake: stakeNum,
+                potentialWin: stakeNum * totalOdds,
                 status: 'PENDING'
               }
             });
           });
-        } catch (txErr: any) {
-          console.error(`[Worker] Atomic transaction failed for user ${user.telegramId}:`, txErr.message);
-          continue;
-        }
 
-        // 4. Place order on SportyBet API
-        const orderRes = await sportyApi.placeOrder({
-          bookingCode,
-          stake: stakeAmount,
-          phone: wallet.phone,
-          sessionToken: wallet.sessionData || undefined
-        });
-
-        if (orderRes.success) {
-          await prisma.bet.update({
-            where: { id: placedBet.id },
-            data: { status: 'PLACED', sportyOrderId: orderRes.orderId }
+          // Place order via SportyBet API using user session cookie
+          const orderResult = await sportyApi.placeOrder({
+            phone: wallet.phone || '',
+            sessionToken: wallet.encryptedPin || wallet.sessionData || '',
+            bookingCode,
+            stake: stakeNum
           });
 
-          console.log(`[Worker] ✅ Bet placed successfully! Order ID: ${orderRes.orderId}`);
-          try {
-            await bot.telegram.sendMessage(
-              user.telegramId,
-              `🎯 *SportyBet Auto-Bet Placed Successfully!*\n\n` +
-              `• Code: \`${bookingCode}\`\n` +
-              `• Source: *@${xHandle}*\n` +
-              `• Stake: *₦${stakeAmount.toFixed(2)}*\n` +
-              `• Total Odds: *${totalOdds.toFixed(2)}*\n` +
-              `• Potential Win: *₦${potentialWin.toFixed(2)}*\n` +
-              `• Order ID: \`${orderRes.orderId}\`\n` +
-              `• Remaining Balance: *₦${(balanceNum - stakeAmount).toFixed(2)}*`,
-              { parse_mode: 'Markdown' }
-            );
-          } catch (e) {}
-        } else {
-          // Refund balance on failure
-          await prisma.$transaction([
-            prisma.user.update({
-              where: { id: user.id },
-              data: { balance: { increment: stakeAmount } }
-            }),
-            prisma.bet.update({
-              where: { id: placedBet.id },
-              data: { status: 'FAILED', errorReason: orderRes.error }
-            })
-          ]);
+          if (orderResult.success) {
+            await prisma.bet.update({
+              where: { id: betRecord.id },
+              data: { status: 'PLACED', sportyOrderId: orderResult.orderId }
+            });
 
-          console.log(`[Worker] ❌ Bet placement failed: ${orderRes.error}. Balance refunded.`);
-          try {
             await bot.telegram.sendMessage(
               user.telegramId,
-              `❌ *SportyBet Auto-Bet Failed & Refunded*\n\n` +
-              `Code: \`${bookingCode}\`\n` +
-              `Reason: ${orderRes.error}\n` +
-              `Your ₦${stakeAmount.toFixed(2)} stake has been refunded to your wallet.`,
+              `🎯 *Automated Bet Placed Successfully!*\n\n` +
+              `📦 Booking Code: \`${bookingCode}\`\n` +
+              `📡 Source: *@${xHandle}*\n` +
+              `📈 Total Odds: *${totalOdds.toFixed(2)}*\n` +
+              `💵 Stake: *₦${stakeNum.toFixed(2)}*\n` +
+              `🏆 Potential Win: *₦{(stakeNum * totalOdds).toFixed(2)}*\n` +
+              `🆔 Order ID: \`${orderResult.orderId}\``,
               { parse_mode: 'Markdown' }
             );
-          } catch (e) {}
+          } else {
+            // Refund user balance on failure
+            await prisma.$transaction([
+              prisma.user.update({
+                where: { id: user.id },
+                data: { balance: { increment: stakeNum } }
+              }),
+              prisma.bet.update({
+                where: { id: betRecord.id },
+                data: { status: 'FAILED', errorReason: orderResult.error }
+              })
+            ]);
+
+            await bot.telegram.sendMessage(
+              user.telegramId,
+              `❌ *Bet Placement Failed*\n\n` +
+              `Booking Code: \`${bookingCode}\`\n` +
+              `Reason: \`${orderResult.error || 'API Rejected'}\`\n\n` +
+              `Your stake of ₦${stakeNum.toFixed(2)} has been refunded to your wallet.`,
+              { parse_mode: 'Markdown' }
+            );
+          }
+        } catch (err: any) {
+          console.error(`[Worker] Error processing bet for user ${user.telegramId}:`, err.message);
         }
       }
     },
-    { connection: redis, concurrency: 5 }
+    { connection: redis }
   );
 
   worker.on('completed', (job) => {
@@ -157,6 +150,66 @@ export function setupWorker(bot: Telegraf) {
   });
 
   return worker;
+}
+
+// Background Polling Job: checks pending Paystack deposits every 20 seconds
+export async function pollPendingDeposits(bot: Telegraf) {
+  try {
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
+    const pendingTxs = await prisma.transaction.findMany({
+      where: {
+        gateway: 'paystack',
+        status: 'PENDING',
+        createdAt: { gte: tenMinutesAgo }
+      },
+      include: { user: true }
+    });
+
+    for (const tx of pendingTxs) {
+      try {
+        const response = await fetch(`https://api.paystack.co/transaction/verify/${tx.reference}`, {
+          headers: {
+            'Authorization': `Bearer ${CONFIG.paystackSecretKey}`
+          }
+        });
+        const data = await response.json() as any;
+
+        if (data && data.status && data.data && data.data.status === 'success') {
+          const amount = data.data.amount / 100;
+          
+          const currentTx = await prisma.transaction.findUnique({ where: { reference: tx.reference } });
+          if (currentTx && currentTx.status === 'PENDING') {
+            await prisma.$transaction([
+              prisma.transaction.update({
+                where: { reference: tx.reference },
+                data: { status: 'SUCCESS' }
+              }),
+              prisma.user.update({
+                where: { id: tx.userId },
+                data: { balance: { increment: amount } }
+              })
+            ]);
+
+            if (tx.user && tx.user.telegramId) {
+              await bot.telegram.sendMessage(
+                tx.user.telegramId,
+                `✅ *Deposit Verified & Credited!*\n\n` +
+                `Amount: *₦${amount.toFixed(2)}*\n` +
+                `Reference: \`${tx.reference}\`\n` +
+                `Status: *SUCCESS*`,
+                { parse_mode: 'Markdown' }
+              );
+            }
+            console.log(`[Deposit Poller] Successfully verified & credited pending deposit ${tx.reference}`);
+          }
+        }
+      } catch (err: any) {
+        console.error(`[Deposit Poller] Error verifying ${tx.reference}:`, err.message);
+      }
+    }
+  } catch (err: any) {
+    console.error('[Deposit Poller] Error fetching pending transactions:', err.message);
+  }
 }
 
 // Scheduled Polling Job: checks X handles every 2 minutes
