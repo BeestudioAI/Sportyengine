@@ -98,7 +98,28 @@ export function setupBot(): Telegraf {
       }
     });
 
-    const paystackUrl = `https://checkout.paystack.com/pay/${reference}`;
+    let paystackUrl = `https://checkout.paystack.com/pay/${reference}`;
+    try {
+      const response = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${CONFIG.paystackSecretKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          email: `user_${telegramId}@sportyengine.com`,
+          amount: Math.round(amount * 100),
+          reference
+        })
+      });
+      const data = await response.json() as any;
+      if (data && data.status && data.data && data.data.authorization_url) {
+        paystackUrl = data.data.authorization_url;
+      }
+    } catch (err) {
+      console.error('[Paystack] Initialization error:', err);
+    }
+
     await ctx.reply(
       `💳 *Deposit Naira Wallet*\n\n` +
       `Amount: ₦${amount.toFixed(2)}\n` +
