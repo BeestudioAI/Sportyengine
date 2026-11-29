@@ -53,30 +53,61 @@ app.get('/api/paystack/callback', async (req, res) => {
       const tx = await prisma.transaction.findUnique({ where: { reference } });
       
       if (tx && tx.status === 'PENDING') {
-        await prisma.$transaction([
-          prisma.transaction.update({
-            where: { reference },
-            data: { status: 'SUCCESS' }
-          }),
-          prisma.user.update({
-            where: { id: tx.userId },
-            data: { balance: { increment: amount } }
-          })
-        ]);
-
         const user = await prisma.user.findUnique({ where: { id: tx.userId } });
-        if (user && user.telegramId) {
-          try {
-            await bot.telegram.sendMessage(
-              user.telegramId,
-              `✅ *Deposit Successful!*\n\n` +
-              `Amount Credited: *₦${amount.toFixed(2)}*\n` +
-              `Reference: \`${reference}\`\n` +
-              `Status: *SUCCESS*`,
-              { parse_mode: 'Markdown' }
-            );
-          } catch (e) {
-            console.error('[Telegram] Failed to send deposit success message:', e);
+        if (user) {
+          // Check if this was a ₦1,000 monthly pass or regular deposit
+          const isPassPayment = amount >= 1000;
+          if (isPassPayment) {
+            const currentExpiry = user.subscriptionExpiresAt ? new Date(user.subscriptionExpiresAt).getTime() : Date.now();
+            const baseTime = Math.max(Date.now(), currentExpiry);
+            const newExpiry = new Date(baseTime + 30 * 24 * 60 * 60 * 1000);
+
+            await prisma.$transaction([
+              prisma.transaction.update({
+                where: { reference },
+                data: { status: 'SUCCESS' }
+              }),
+              prisma.user.update({
+                where: { id: user.id },
+                data: {
+                  subscriptionPlan: 'MONTHLY_1000',
+                  subscriptionExpiresAt: newExpiry
+                }
+              })
+            ]);
+
+            try {
+              await bot.telegram.sendMessage(
+                user.telegramId,
+                `💎 *Monthly Pass Subscribed / Renewed Successfully!*\n\n` +
+                `Plan: *₦1,000 / 30-Day Pass*\n` +
+                `Expires At: *${newExpiry.toISOString().split('T')[0]}*\n` +
+                `Reference: \`${reference}\``,
+                { parse_mode: 'Markdown' }
+              );
+            } catch (e) {}
+          } else {
+            // Regular wallet deposit fallback
+            await prisma.$transaction([
+              prisma.transaction.update({
+                where: { reference },
+                data: { status: 'SUCCESS' }
+              }),
+              prisma.user.update({
+                where: { id: user.id },
+                data: { balance: { increment: amount } }
+              })
+            ]);
+
+            try {
+              await bot.telegram.sendMessage(
+                user.telegramId,
+                `✅ *Deposit Successful!*\n\n` +
+                `Amount Credited: *₦${amount.toFixed(2)}*\n` +
+                `Reference: \`${reference}\``,
+                { parse_mode: 'Markdown' }
+              );
+            } catch (e) {}
           }
         }
       }
@@ -86,7 +117,7 @@ app.get('/api/paystack/callback', async (req, res) => {
           <body style="font-family: Arial, sans-serif; text-align: center; padding-top: 50px; background: #0f172a; color: #fff;">
             <div style="max-width: 400px; margin: auto; background: #1e293b; padding: 30px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);">
               <h1 style="color: #22c55e;">Payment Successful! 🎉</h1>
-              <p>Your SportyEngine wallet has been credited with <strong>₦${amount.toFixed(2)}</strong>.</p>
+              <p>Your SportyEngine subscription / deposit has been processed successfully.</p>
               <p style="color: #94a3b8; font-size: 14px;">You can now close this window and return to Telegram.</p>
             </div>
           </body>
@@ -99,7 +130,6 @@ app.get('/api/paystack/callback', async (req, res) => {
             <div style="max-width: 400px; margin: auto; background: #1e293b; padding: 30px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);">
               <h1 style="color: #ef4444;">Payment Pending or Failed ⚠️</h1>
               <p>We could not verify your payment status yet for reference <code>${reference}</code>.</p>
-              <p style="color: #94a3b8; font-size: 14px;">If you completed the transfer, your balance will update automatically shortly.</p>
             </div>
           </body>
         </html>

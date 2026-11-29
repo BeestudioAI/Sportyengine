@@ -6,7 +6,7 @@ import { Telegraf } from 'telegraf';
 
 export const betQueue = new Queue('sporty-bet-queue', { connection: redis });
 
-// Background Worker: Polling X handles & executing automated bets with Prisma atomic transaction
+// Background Worker: Polling X handles & executing automated bets with entitlement checks
 export function setupWorker(bot: Telegraf) {
   const worker = new Worker(
     'sporty-bet-queue',
@@ -34,9 +34,20 @@ export function setupWorker(bot: Telegraf) {
 
       const totalOdds = shareResult.totalOdds || 1.0;
 
-      // 3. Process each subscriber atomically
+      // 3. Process each subscriber with entitlement check
       for (const sub of subscriptions) {
         const user = sub.user;
+
+        // Entitlement check: not blocked AND (free pass OR active subscription)
+        const now = new Date();
+        const hasValidSub = user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > now;
+        const isEntitled = !user.isBlocked && (user.isFreePass || hasValidSub);
+
+        if (!isEntitled) {
+          console.log(`[Worker] User ${user.telegramId} subscription expired or blocked. Skipping.`);
+          continue;
+        }
+
         const stakeNum = Number(user.stake);
         const balanceNum = Number(user.balance);
 
@@ -46,7 +57,7 @@ export function setupWorker(bot: Telegraf) {
             await bot.telegram.sendMessage(
               user.telegramId,
               `⚠️ *Insufficient Wallet Balance*\n\n` +
-              `Booking code \`${bookingCode}\` was detected from *@${xHandle}* (Odds: *${totalOdds.toFixed(2)}*), but your balance is ₦${balanceNum.toFixed(2)} (Stake: ₦${stakeNum.toFixed(2)}).\n\n` +
+              `Booking code \`${bookingCode}\` was detected from *@${xHandle}* (Odds: *${totalOdds.toFixed(2)}*), but your wallet balance is ₦${balanceNum.toFixed(2)} (Stake: ₦${stakeNum.toFixed(2)}).\n\n` +
               `Please deposit funds using \`/deposit <amount>\``,
               { parse_mode: 'Markdown' }
             );
@@ -71,10 +82,23 @@ export function setupWorker(bot: Telegraf) {
             // Deduct balance
             await tx.user.update({
               where: { id: user.id },
-              data: { balance: { decrement: stakeNum } }
+              data: {
+                balance: { decrement: stakeNum },
+                totalBetsPlaced: { increment: 1 }
+              }
             });
 
-            // Create bet log
+            // Create bet log & bet record
+            await tx.betRecord.create({
+              data: {
+                userId: user.id,
+                bookingCode,
+                handle: xHandle,
+                stake: stakeNum,
+                status: 'PLACED'
+              }
+            });
+
             return await tx.bet.create({
               data: {
                 userId: user.id,
@@ -100,6 +124,11 @@ export function setupWorker(bot: Telegraf) {
               data: { status: 'PLACED', sportyOrderId: orderResult.orderId }
             });
 
+            await prisma.betRecord.updateMany({
+              where: { userId: user.id, bookingCode, status: 'PLACED' },
+              data: { sportyBetRef: orderResult.orderId }
+            });
+
             await bot.telegram.sendMessage(
               user.telegramId,
               `🎯 *Automated Bet Placed Successfully!*\n\n` +
@@ -123,6 +152,11 @@ export function setupWorker(bot: Telegraf) {
                 data: { status: 'FAILED', errorReason: orderResult.error }
               })
             ]);
+
+            await prisma.betRecord.updateMany({
+              where: { userId: user.id, bookingCode, status: 'PLACED' },
+              data: { status: 'FAILED' }
+            });
 
             await bot.telegram.sendMessage(
               user.telegramId,
@@ -152,7 +186,7 @@ export function setupWorker(bot: Telegraf) {
   return worker;
 }
 
-// Background Polling Job: checks pending Paystack deposits every 20 seconds
+// Background Polling Job: checks pending Paystack deposits / subscriptions every 20 seconds
 export async function pollPendingDeposits(bot: Telegraf) {
   try {
     const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
@@ -179,28 +213,62 @@ export async function pollPendingDeposits(bot: Telegraf) {
           
           const currentTx = await prisma.transaction.findUnique({ where: { reference: tx.reference } });
           if (currentTx && currentTx.status === 'PENDING') {
-            await prisma.$transaction([
-              prisma.transaction.update({
-                where: { reference: tx.reference },
-                data: { status: 'SUCCESS' }
-              }),
-              prisma.user.update({
-                where: { id: tx.userId },
-                data: { balance: { increment: amount } }
-              })
-            ]);
+            const user = tx.user;
+            if (user) {
+              const isPassPayment = amount >= 1000;
+              if (isPassPayment) {
+                const currentExpiry = user.subscriptionExpiresAt ? new Date(user.subscriptionExpiresAt).getTime() : Date.now();
+                const baseTime = Math.max(Date.now(), currentExpiry);
+                const newExpiry = new Date(baseTime + 30 * 24 * 60 * 60 * 1000);
 
-            if (tx.user && tx.user.telegramId) {
-              await bot.telegram.sendMessage(
-                tx.user.telegramId,
-                `✅ *Deposit Verified & Credited!*\n\n` +
-                `Amount: *₦${amount.toFixed(2)}*\n` +
-                `Reference: \`${tx.reference}\`\n` +
-                `Status: *SUCCESS*`,
-                { parse_mode: 'Markdown' }
-              );
+                await prisma.$transaction([
+                  prisma.transaction.update({
+                    where: { reference: tx.reference },
+                    data: { status: 'SUCCESS' }
+                  }),
+                  prisma.user.update({
+                    where: { id: user.id },
+                    data: {
+                      subscriptionPlan: 'MONTHLY_1000',
+                      subscriptionExpiresAt: newExpiry
+                    }
+                  })
+                ]);
+
+                if (user.telegramId) {
+                  await bot.telegram.sendMessage(
+                    user.telegramId,
+                    `💎 *Monthly Pass Verified & Activated!* 🎉\n\n` +
+                    `Plan: *₦1,000 / 30-Day Pass*\n` +
+                    `Expires At: *${newExpiry.toISOString().split('T')[0]}*\n` +
+                    `Reference: \`${tx.reference}\``,
+                    { parse_mode: 'Markdown' }
+                  );
+                }
+              } else {
+                await prisma.$transaction([
+                  prisma.transaction.update({
+                    where: { reference: tx.reference },
+                    data: { status: 'SUCCESS' }
+                  }),
+                  prisma.user.update({
+                    where: { id: user.id },
+                    data: { balance: { increment: amount } }
+                  })
+                ]);
+
+                if (user.telegramId) {
+                  await bot.telegram.sendMessage(
+                    user.telegramId,
+                    `✅ *Deposit Verified & Credited!*\n\n` +
+                    `Amount: *₦${amount.toFixed(2)}*\n` +
+                    `Reference: \`${tx.reference}\``,
+                    { parse_mode: 'Markdown' }
+                  );
+                }
+              }
             }
-            console.log(`[Deposit Poller] Successfully verified & credited pending deposit ${tx.reference}`);
+            console.log(`[Deposit Poller] Successfully verified pending transaction ${tx.reference}`);
           }
         }
       } catch (err: any) {

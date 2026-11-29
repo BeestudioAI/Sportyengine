@@ -17,5 +17,6 @@ export const CONFIG = {
   sportyOperId: process.env.SPORTY_OPER_ID || 'ng',
   sportyClientId: process.env.SPORTY_CLIENT_ID || 'web',
   xAuthToken: process.env.X_AUTH_TOKEN || '',
-  xCt0: process.env.X_CT0 || ''
+  xCt0: process.env.X_CT0 || '',
+  adminTelegramIds: (process.env.ADMIN_TELEGRAM_IDS || '').split(',').map(id => id.trim()).filter(Boolean)
 };

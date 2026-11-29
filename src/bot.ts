@@ -9,11 +9,22 @@ export function setupBot(): Telegraf {
 
   const bot = new Telegraf(CONFIG.telegramToken);
 
+  // Helper to check if user is admin
+  async function isAdmin(telegramId: string, userId?: string): Promise<boolean> {
+    if (CONFIG.adminTelegramIds.includes(telegramId)) return true;
+    if (userId) {
+      const u = await prisma.user.findUnique({ where: { id: userId } });
+      if (u && u.role === 'ADMIN') return true;
+    }
+    const u2 = await prisma.user.findUnique({ where: { telegramId } });
+    return Boolean(u2 && (u2.role === 'ADMIN' || CONFIG.adminTelegramIds.includes(telegramId)));
+  }
+
   // Helper to render main dashboard view & keyboard
   async function renderDashboard(ctx: any, telegramId: string, isEdit = false) {
     const user = await prisma.user.findUnique({
       where: { telegramId },
-      include: { wallets: true, subscriptions: { where: { isActive: true } }, bets: true }
+      include: { wallets: true, subscriptions: { where: { isActive: true } } }
     });
 
     if (!user) {
@@ -29,23 +40,44 @@ export function setupBot(): Telegraf {
     const stakeNum = Number(user.stake);
     const sessionActive = wallet && wallet.encryptedPin && wallet.encryptedPin.length > 20;
 
+    // Subscription status calculation
+    const now = new Date();
+    const hasValidSub = user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > now;
+    let passStatus = '⛔ Inactive / Expired';
+    if (user.isFreePass) {
+      passStatus = '🆓 Free Pass (Active)';
+    } else if (hasValidSub) {
+      const expStr = new Date(user.subscriptionExpiresAt!).toISOString().split('T')[0];
+      passStatus = `✅ Active (expires ${expStr})`;
+    }
+
+    const userIsAdmin = await isAdmin(telegramId, user.id);
+
     const text = 
       `⚽ *SportyBet Auto-Bet Engine Dashboard*\n\n` +
       `👤 User: *@${user.username || telegramId}*\n` +
+      `💎 Pass Status: *${passStatus}*\n` +
       `💰 Wallet Balance: *₦${balanceNum.toFixed(2)}*\n` +
       `🎯 Default Stake: *₦${stakeNum.toFixed(2)}*\n` +
       `📱 SportyBet Phone: *${wallet?.phone || 'Not Linked'}*\n` +
       `🔑 Session Status: *${sessionActive ? '🟢 Active' : '🔴 Missing / Expired'}*\n` +
       `📡 Followed Handles: *${user.subscriptions.length}*\n` +
-      `🎲 Total Bets Placed: *${user.bets.length}*\n` +
+      `🎲 Total Bets Placed: *${user.totalBetsPlaced}*\n` +
       `🟢 Engine Status: *Active & Polling*\n`;
 
-    const keyboard = Markup.inlineKeyboard([
-      [Markup.button.callback('💰 Deposit', 'cb:deposit'), Markup.button.callback('🎯 Set Stake', 'cb:stake')],
-      [Markup.button.callback('📡 Followed Handles', 'cb:handles'), Markup.button.callback('➕ Follow Handle', 'cb:follow')],
-      [Markup.button.callback('📱 Link SportyBet', 'cb:wallet'), Markup.button.callback('🔑 Update Session', 'cb:session')],
-      [Markup.button.callback('🧪 Test Booking Code', 'cb:testbet'), Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
-    ]);
+    const keyboardRows = [
+      [Markup.button.callback('💎 Subscribe (₦1k/30d)', 'cb:subscribe'), Markup.button.callback('💰 Deposit', 'cb:deposit')],
+      [Markup.button.callback('🎯 Set Stake', 'cb:stake'), Markup.button.callback('📡 Handles', 'cb:handles')],
+      [Markup.button.callback('➕ Follow Handle', 'cb:follow'), Markup.button.callback('📱 Link Phone', 'cb:wallet')],
+      [Markup.button.callback('🔑 Update Session', 'cb:session'), Markup.button.callback('🧪 Test Code', 'cb:testbet')],
+      [Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
+    ];
+
+    if (userIsAdmin) {
+      keyboardRows.unshift([Markup.button.callback('🛡️ Admin Control Panel', 'cb:admin:home')]);
+    }
+
+    const keyboard = Markup.inlineKeyboard(keyboardRows);
 
     if (isEdit) {
       try {
@@ -76,6 +108,30 @@ export function setupBot(): Telegraf {
     if (!user) {
       await redis.del(stateKey);
       return ctx.reply('❌ Please start the bot first with /start');
+    }
+
+    const userIsAdmin = await isAdmin(telegramId, user.id);
+
+    // Admin Broadcast text capture
+    if (state === 'waiting_broadcast_msg' && userIsAdmin) {
+      await redis.del(stateKey);
+      const allUsers = await prisma.user.findMany({ select: { telegramId: true } });
+      let sentCount = 0;
+      let failCount = 0;
+
+      for (const u of allUsers) {
+        try {
+          await bot.telegram.sendMessage(u.telegramId, `📢 *Announcement*\n\n${text}`, { parse_mode: 'Markdown' });
+          sentCount++;
+        } catch (e) {
+          failCount++;
+        }
+      }
+
+      return ctx.reply(
+        `📢 *Broadcast Complete*\n\nSuccessfully sent to *${sentCount}* users (Failed: ${failCount}).`,
+        Markup.inlineKeyboard([[Markup.button.callback('🛡️ Admin Home', 'cb:admin:home')]])
+      );
     }
 
     if (state === 'waiting_deposit_amount') {
@@ -109,9 +165,7 @@ export function setupBot(): Telegraf {
         if (data && data.status && data.data && data.data.authorization_url) {
           paystackUrl = data.data.authorization_url;
         }
-      } catch (err) {
-        console.error('[Paystack] Initialization error:', err);
-      }
+      } catch (err) {}
 
       return ctx.reply(
         `💳 *Deposit Checkout Generated*\n\n` +
@@ -168,7 +222,6 @@ export function setupBot(): Telegraf {
 
     if (state === 'waiting_link_wallet') {
       await redis.del(stateKey);
-      // Try to auto-delete user message containing phone/credentials for security
       try { await ctx.deleteMessage(); } catch (e) {}
 
       const phone = text;
@@ -255,9 +308,249 @@ export function setupBot(): Telegraf {
       return ctx.editMessageText('❌ Please start the bot first with /start').catch(() => {});
     }
 
+    const userIsAdmin = await isAdmin(telegramId, user.id);
+
+    // --- Admin Callbacks ---
+    if (data.startsWith('cb:admin:')) {
+      if (!userIsAdmin) {
+        return ctx.editMessageText('❌ Unauthorized admin action.').catch(() => {});
+      }
+
+      if (data === 'cb:admin:home') {
+        const totalUsers = await prisma.user.count();
+        const freePassUsers = await prisma.user.count({ where: { isFreePass: true } });
+        const blockedUsers = await prisma.user.count({ where: { isBlocked: true } });
+        const now = new Date();
+        const paidSubs = await prisma.user.count({ where: { subscriptionExpiresAt: { gt: now } } });
+        const totalBets = await prisma.betRecord.count();
+        const wonBets = await prisma.betRecord.count({ where: { status: 'WON' } });
+
+        return ctx.editMessageText(
+          `🛡️ *Admin Control Panel*\n\n` +
+          `👥 Total Users: *${totalUsers}*\n` +
+          `💎 Active Paid Subs: *${paidSubs}*\n` +
+          `🆓 Free Pass Users: *${freePassUsers}*\n` +
+          `🚫 Blocked Users: *${blockedUsers}*\n` +
+          `🎲 Total Bets Placed: *${totalBets}*\n` +
+          `🏆 WON Bets: *${wonBets}*\n`,
+          {
+            parse_mode: 'Markdown',
+            ...Markup.inlineKeyboard([
+              [Markup.button.callback('👥 Manage Users', 'cb:admin:users:0'), Markup.button.callback('🏆 Track Wins', 'cb:admin:wins:0')],
+              [Markup.button.callback('📢 Broadcast', 'cb:admin:broadcast'), Markup.button.callback('🏠 Main Menu', 'cb:menu')]
+            ])
+          }
+        ).catch(() => {});
+      }
+
+      if (data.startsWith('cb:admin:users:')) {
+        const page = parseInt(data.split(':')[3] || '0', 10);
+        const pageSize = 5;
+        const users = await prisma.user.findMany({
+          skip: page * pageSize,
+          take: pageSize,
+          orderBy: { createdAt: 'desc' },
+          include: { wallets: true }
+        });
+        const total = await prisma.user.count();
+
+        const buttons = users.map(u => [
+          Markup.button.callback(
+            `@${u.username || u.telegramId.substring(0, 6)} (${u.isFreePass ? 'Free' : u.isBlocked ? 'Blocked' : 'User'})`,
+            `cb:admin:user:${u.id}`
+          )
+        ]);
+
+        const paginationRow = [];
+        if (page > 0) paginationRow.push(Markup.button.callback('⬅️ Prev', `cb:admin:users:${page - 1}`));
+        if ((page + 1) * pageSize < total) paginationRow.push(Markup.button.callback('Next ➡️', `cb:admin:users:${page + 1}`));
+        if (paginationRow.length > 0) buttons.push(paginationRow);
+
+        buttons.push([Markup.button.callback('🛡️ Admin Home', 'cb:admin:home')]);
+
+        return ctx.editMessageText(
+          `👥 *Manage Users (Page ${page + 1})*\nClick a user to inspect or modify entitlements:`,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) }
+        ).catch(() => {});
+      }
+
+      if (data.startsWith('cb:admin:user:')) {
+        const targetUserId = data.split(':')[3];
+        const target = await prisma.user.findUnique({
+          where: { id: targetUserId },
+          include: { wallets: true }
+        });
+
+        if (!target) return ctx.editMessageText('❌ User not found.');
+
+        const now = new Date();
+        const hasSub = target.subscriptionExpiresAt && new Date(target.subscriptionExpiresAt) > now;
+
+        return ctx.editMessageText(
+          `👤 *User Details*\n\n` +
+          `Telegram ID: \`${target.telegramId}\`\n` +
+          `Username: @${target.username || 'N/A'}\n` +
+          `Balance: ₦${Number(target.balance).toFixed(2)}\n` +
+          `Stake: ₦${Number(target.stake).toFixed(2)}\n` +
+          `Free Pass: *${target.isFreePass ? 'YES' : 'NO'}*\n` +
+          `Blocked: *${target.isBlocked ? 'YES' : 'NO'}*\n` +
+          `Subscription Active: *${hasSub ? 'YES' : 'NO'}*\n` +
+          `Total Bets: *${target.totalBetsPlaced}*`,
+          {
+            parse_mode: 'Markdown',
+            ...Markup.inlineKeyboard([
+              [
+                Markup.button.callback(target.isFreePass ? '🚫 Revoke Free Pass' : '🆓 Grant Free Pass', `cb:admin:action:free:${target.id}`),
+                Markup.button.callback(target.isBlocked ? '✅ Unblock' : '🚫 Block', `cb:admin:action:block:${target.id}`)
+              ],
+              [Markup.button.callback('➕ Grant +30d Pass', `cb:admin:action:pass30:${target.id}`)],
+              [Markup.button.callback('⬅️ Back to Users', 'cb:admin:users:0')]
+            ])
+          }
+        ).catch(() => {});
+      }
+
+      if (data.startsWith('cb:admin:action:')) {
+        const parts = data.split(':');
+        const action = parts[3];
+        const targetUserId = parts[4];
+        const target = await prisma.user.findUnique({ where: { id: targetUserId } });
+
+        if (target) {
+          if (action === 'free') {
+            await prisma.user.update({ where: { id: targetUserId }, data: { isFreePass: !target.isFreePass } });
+          } else if (action === 'block') {
+            await prisma.user.update({ where: { id: targetUserId }, data: { isBlocked: !target.isBlocked } });
+          } else if (action === 'pass30') {
+            const currentExpiry = target.subscriptionExpiresAt ? new Date(target.subscriptionExpiresAt).getTime() : Date.now();
+            const baseTime = Math.max(Date.now(), currentExpiry);
+            const newExpiry = new Date(baseTime + 30 * 24 * 60 * 60 * 1000);
+            await prisma.user.update({
+              where: { id: targetUserId },
+              data: { subscriptionPlan: 'MONTHLY_1000', subscriptionExpiresAt: newExpiry }
+            });
+          }
+        }
+
+        // Return to user details
+        return ctx.editMessageText('✅ User entitlement updated successfully.', Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Users', 'cb:admin:users:0')]])).catch(() => {});
+      }
+
+      if (data.startsWith('cb:admin:wins:')) {
+        const page = parseInt(data.split(':')[3] || '0', 10);
+        const pageSize = 5;
+        const records = await prisma.betRecord.findMany({
+          skip: page * pageSize,
+          take: pageSize,
+          orderBy: { createdAt: 'desc' },
+          include: { user: true }
+        });
+
+        const buttons = records.map(r => [
+          Markup.button.callback(
+            `[${r.status}] Code ${r.bookingCode} (@${r.handle})`,
+            `cb:admin:betdetail:${r.id}`
+          )
+        ]);
+        buttons.push([Markup.button.callback('🛡️ Admin Home', 'cb:admin:home')]);
+
+        return ctx.editMessageText(
+          `🏆 *Track Wins & Bets (Page ${page + 1})*\nSelect a bet to mark WON / LOST:`,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) }
+        ).catch(() => {});
+      }
+
+      if (data.startsWith('cb:admin:betdetail:')) {
+        const betId = data.split(':')[3];
+        const bet = await prisma.betRecord.findUnique({ where: { id: betId }, include: { user: true } });
+        if (!bet) return ctx.editMessageText('❌ Bet record not found.');
+
+        return ctx.editMessageText(
+          `📦 *Bet Record Details*\n\n` +
+          `User: @${bet.user.username || bet.user.telegramId}\n` +
+          `Booking Code: \`${bet.bookingCode}\`\n` +
+          `Handle: @${bet.handle}\n` +
+          `Stake: ₦${bet.stake}\n` +
+          `Status: *${bet.status}*\n` +
+          `SportyRef: \`${bet.sportyBetRef || 'N/A'}\``,
+          {
+            parse_mode: 'Markdown',
+            ...Markup.inlineKeyboard([
+              [
+                Markup.button.callback('✅ Mark WON', `cb:admin:betstatus:${bet.id}:WON`),
+                Markup.button.callback('❌ Mark LOST', `cb:admin:betstatus:${bet.id}:LOST`)
+              ],
+              [Markup.button.callback('⬅️ Back to Wins', 'cb:admin:wins:0')]
+            ])
+          }
+        ).catch(() => {});
+      }
+
+      if (data.startsWith('cb:admin:betstatus:')) {
+        const parts = data.split(':');
+        const betId = parts[3];
+        const newStatus = parts[4];
+        await prisma.betRecord.update({ where: { id: betId }, data: { status: newStatus } });
+
+        return ctx.editMessageText(`✅ Bet marked as *${newStatus}*.`, Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Wins', 'cb:admin:wins:0')]])).catch(() => {});
+      }
+
+      if (data === 'cb:admin:broadcast') {
+        await redis.set(`ui_state:${telegramId}`, 'waiting_broadcast_msg', 'EX', 300);
+        return ctx.editMessageText(
+          `📢 *Broadcast Announcement*\n\nPlease reply with the broadcast message text to send to all users:`,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cb:admin:home')]]) }
+        ).catch(() => {});
+      }
+    }
+
+    // --- Standard User Callbacks ---
     if (data === 'cb:menu' || data === 'cb:refresh') {
       await redis.del(`ui_state:${telegramId}`);
       return renderDashboard(ctx, telegramId, true);
+    }
+
+    if (data === 'cb:subscribe') {
+      const amount = 1000;
+      const reference = `SUB_${user.id}_${Date.now()}`;
+      await prisma.transaction.create({
+        data: { userId: user.id, amount, reference, status: 'PENDING', gateway: 'paystack' }
+      });
+
+      let paystackUrl = `https://checkout.paystack.com/pay/${reference}`;
+      try {
+        const response = await fetch('https://api.paystack.co/transaction/initialize', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${CONFIG.paystackSecretKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            email: `user_${telegramId}@sportyengine.com`,
+            amount: Math.round(amount * 100),
+            reference,
+            callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback',
+            metadata: { telegramId, plan: 'MONTHLY_1000', days: 30 }
+          })
+        });
+        const resData = await response.json() as any;
+        if (resData && resData.status && resData.data && resData.data.authorization_url) {
+          paystackUrl = resData.data.authorization_url;
+        }
+      } catch (err) {}
+
+      return ctx.editMessageText(
+        `💎 *Monthly Pass Checkout (₦1,000 / 30 Days)*\n\n` +
+        `Reference: \`${reference}\`\n\n` +
+        `Click below to subscribe or renew your 30-day automated betting pass via Paystack:`,
+        {
+          parse_mode: 'Markdown',
+          ...Markup.inlineKeyboard([
+            [Markup.button.url('🌐 Pay ₦1,000 via Paystack', paystackUrl)],
+            [Markup.button.callback('⬅️ Back to Menu', 'cb:menu')]
+          ])
+        }
+      ).catch(() => {});
     }
 
     if (data === 'cb:deposit') {
@@ -459,6 +752,85 @@ export function setupBot(): Telegraf {
   bot.command('menu', async (ctx) => {
     const telegramId = ctx.from.id.toString();
     return renderDashboard(ctx, telegramId, false);
+  });
+
+  bot.command('subscribe', async (ctx) => {
+    const telegramId = ctx.from.id.toString();
+    const user = await prisma.user.findUnique({ where: { telegramId } });
+    if (!user) return ctx.reply('❌ Please start the bot first with /start');
+
+    const amount = 1000;
+    const reference = `SUB_${user.id}_${Date.now()}`;
+    await prisma.transaction.create({
+      data: { userId: user.id, amount, reference, status: 'PENDING', gateway: 'paystack' }
+    });
+
+    let paystackUrl = `https://checkout.paystack.com/pay/${reference}`;
+    try {
+      const response = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${CONFIG.paystackSecretKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          email: `user_${telegramId}@sportyengine.com`,
+          amount: Math.round(amount * 100),
+          reference,
+          callback_url: 'https://sportyengine-production.up.railway.app/api/paystack/callback',
+          metadata: { telegramId, plan: 'MONTHLY_1000', days: 30 }
+        })
+      });
+      const data = await response.json() as any;
+      if (data && data.status && data.data && data.data.authorization_url) {
+        paystackUrl = data.data.authorization_url;
+      }
+    } catch (err) {}
+
+    await ctx.reply(
+      `💎 *Monthly Pass Subscription (₦1,000 / 30 Days)*\n\n` +
+      `Reference: \`${reference}\`\n\n` +
+      `Click below to subscribe or renew securely:`,
+      {
+        parse_mode: 'Markdown',
+        ...Markup.inlineKeyboard([[Markup.button.url('🌐 Pay ₦1,000 via Paystack', paystackUrl)]])
+      }
+    );
+  });
+
+  bot.command('admin', async (ctx) => {
+    const telegramId = ctx.from.id.toString();
+    const user = await prisma.user.findUnique({ where: { telegramId } });
+    const userIsAdmin = await isAdmin(telegramId, user?.id);
+
+    if (!userIsAdmin) {
+      return ctx.reply('❌ Unauthorized access.');
+    }
+
+    const totalUsers = await prisma.user.count();
+    const freePassUsers = await prisma.user.count({ where: { isFreePass: true } });
+    const blockedUsers = await prisma.user.count({ where: { isBlocked: true } });
+    const now = new Date();
+    const paidSubs = await prisma.user.count({ where: { subscriptionExpiresAt: { gt: now } } });
+    const totalBets = await prisma.betRecord.count();
+    const wonBets = await prisma.betRecord.count({ where: { status: 'WON' } });
+
+    await ctx.reply(
+      `🛡️ *Admin Control Panel*\n\n` +
+      `👥 Total Users: *${totalUsers}*\n` +
+      `💎 Active Paid Subs: *${paidSubs}*\n` +
+      `🆓 Free Pass Users: *${freePassUsers}*\n` +
+      `🚫 Blocked Users: *${blockedUsers}*\n` +
+      `🎲 Total Bets Placed: *${totalBets}*\n` +
+      `🏆 WON Bets: *${wonBets}*\n`,
+      {
+        parse_mode: 'Markdown',
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('👥 Manage Users', 'cb:admin:users:0'), Markup.button.callback('🏆 Track Wins', 'cb:admin:wins:0')],
+          [Markup.button.callback('📢 Broadcast', 'cb:admin:broadcast'), Markup.button.callback('🏠 Main Menu', 'cb:menu')]
+        ])
+      }
+    );
   });
 
   bot.command('deposit', async (ctx) => {

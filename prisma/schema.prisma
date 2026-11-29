@@ -8,19 +8,26 @@ generator client {
 }
 
 model User {
-  id            String    @id @default(uuid())
-  telegramId    String    @unique
-  username      String?
-  balance       Decimal   @default(0.00) @db.Decimal(12, 2) // Isolated Naira wallet balance
-  stake         Decimal   @default(50.00) @db.Decimal(12, 2) // Default fixed stake (₦10 - ₦200)
-  isActive      Boolean   @default(true)
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  id                    String       @id @default(uuid())
+  telegramId            String       @unique
+  username              String?
+  balance               Decimal      @default(0.00) @db.Decimal(12, 2) // Isolated Naira wallet balance
+  stake                 Decimal      @default(50.00) @db.Decimal(12, 2) // Default fixed stake (₦10 - ₦200)
+  isActive              Boolean      @default(true)
+  role                  String       @default("USER") // USER, ADMIN
+  isBlocked             Boolean      @default(false)
+  isFreePass            Boolean      @default(false)
+  subscriptionPlan      String?      // e.g. "MONTHLY_1000"
+  subscriptionExpiresAt DateTime?
+  totalBetsPlaced       Int          @default(0)
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
 
-  wallets       Wallet[]
-  bets          Bet[]
-  transactions  Transaction[]
-  subscriptions Subscription[]
+  wallets               Wallet[]
+  bets                  Bet[]
+  betRecords            BetRecord[]
+  transactions          Transaction[]
+  subscriptions         Subscription[]
 }
 
 model Wallet {
@@ -47,6 +54,18 @@ model Bet {
   sportyOrderId String?
   errorReason   String?
   createdAt     DateTime @default(now())
+}
+
+model BetRecord {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookingCode  String
+  handle       String
+  stake        Float
+  status       String   @default("PLACED") // PLACED, WON, LOST, FAILED
+  sportyBetRef String?
+  createdAt    DateTime @default(now())
 }
 
 model Transaction {
