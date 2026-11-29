@@ -1,0 +1,78 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id            String    @id @default(uuid())
+  telegramId    String    @unique
+  username      String?
+  balance       Decimal   @default(0.00) @db.Decimal(12, 2) // Isolated Naira wallet balance
+  stake         Decimal   @default(50.00) @db.Decimal(12, 2) // Default fixed stake (₦10 - ₦200)
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  wallets       Wallet[]
+  bets          Bet[]
+  transactions  Transaction[]
+  subscriptions Subscription[]
+}
+
+model Wallet {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider     String   @default("SportyBetNG")
+  phone        String?
+  encryptedPin String?  // Encrypted SportyBet password/PIN session token
+  sessionData  String?  // JSON cookies / tokens
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model Bet {
+  id            String   @id @default(uuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookingCode   String
+  stake         Decimal  @db.Decimal(12, 2)
+  potentialWin  Decimal  @default(0.00) @db.Decimal(12, 2)
+  status        String   @default("PENDING") // PENDING, PLACED, FAILED, WON, LOST
+  sportyOrderId String?
+  errorReason   String?
+  createdAt     DateTime @default(now())
+}
+
+model Transaction {
+  id            String   @id @default(uuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  amount        Decimal  @db.Decimal(12, 2)
+  reference     String   @unique
+  status        String   @default("PENDING") // PENDING, SUCCESS, FAILED
+  gateway       String   @default("paystack")
+  createdAt     DateTime @default(now())
+}
+
+model Subscription {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  xHandle      String   // Twitter handle being monitored e.g. "SportyBetGuru"
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+}
+
+model ProcessedCode {
+  id          String   @id @default(uuid())
+  bookingCode String   @unique
+  xHandle     String
+  tweetId     String?
+  createdAt   DateTime @default(now())
+}

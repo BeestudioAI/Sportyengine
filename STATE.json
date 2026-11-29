@@ -1,0 +1,20 @@
+{
+  "project": "sportybet-bot",
+  "version": "1.0.0",
+  "locked_goal": "Multi-user Telegram bot (Telegraf + TypeScript + PostgreSQL/Prisma + BullMQ/Redis + Paystack NGN deposits) monitoring X for SportyBet booking codes, placing automated bets with ₦10–₦200 fixed stakes.",
+  "tech_stack": {
+    "runtime": "Node.js 24 + TypeScript",
+    "bot_framework": "Telegraf",
+    "db": "PostgreSQL + Prisma ORM",
+    "queue": "BullMQ + Redis",
+    "payment": "Paystack Webhooks (NGN)",
+    "automation": "Playwright + X API / GraphQL Interceptor"
+  },
+  "phases": {
+    "phase_1_recon": "COMPLETE",
+    "phase_2_architecture": "COMPLETE",
+    "phase_3_implementation": "IN_PROGRESS",
+    "phase_4_deployment_zip": "PENDING"
+  },
+  "created_at": "2025-11-29T07:44:00.000Z"
+}

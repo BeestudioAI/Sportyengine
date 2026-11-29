@@ -1,0 +1,7 @@
+[providers]
+builder = "nixpacks"
+
+[deploy]
+startCommand = "npx prisma migrate deploy && node dist/index.js"
+restartPolicyType = "on-failure"
+restartPolicyMaxRetries = 3
