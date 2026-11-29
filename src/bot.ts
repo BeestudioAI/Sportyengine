@@ -2,23 +2,30 @@ import { Telegraf, Markup } from 'telegraf';
 import { CONFIG, prisma, redis } from './config.js';
 import { sportyApi } from './services/sportyService.js';
 
+// Unified helper to check if user is admin
+export function isAdminUser(user: { role?: string | null; telegramId?: string | null } | null, telegramId?: string): boolean {
+  const tId = telegramId || user?.telegramId || undefined;
+  if (tId && CONFIG.adminTelegramIds.includes(tId)) return true;
+  if (user?.role === 'ADMIN') return true;
+  return false;
+}
+
+// Unified entitlement helper
+export function hasActiveSubscription(user: { role?: string | null; telegramId?: string | null; isBlocked?: boolean | null; isFreePass?: boolean | null; subscriptionExpiresAt?: Date | null } | null, telegramId?: string): boolean {
+  if (!user || user.isBlocked) return false;
+  const tId = telegramId || user.telegramId || undefined;
+  if (isAdminUser(user, tId)) return true;
+  if (user.isFreePass) return true;
+  if (user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > new Date()) return true;
+  return false;
+}
+
 export function setupBot(): Telegraf {
   if (!CONFIG.telegramToken) {
     console.warn('[Telegram] WARNING: TELEGRAM_BOT_TOKEN not set.');
   }
 
   const bot = new Telegraf(CONFIG.telegramToken);
-
-  // Helper to check if user is admin
-  async function isAdmin(telegramId: string, userId?: string): Promise<boolean> {
-    if (CONFIG.adminTelegramIds.includes(telegramId)) return true;
-    if (userId) {
-      const u = await prisma.user.findUnique({ where: { id: userId } });
-      if (u && u.role === 'ADMIN') return true;
-    }
-    const u2 = await prisma.user.findUnique({ where: { telegramId } });
-    return Boolean(u2 && (u2.role === 'ADMIN' || CONFIG.adminTelegramIds.includes(telegramId)));
-  }
 
   // Helper to render main dashboard view & keyboard
   async function renderDashboard(ctx: any, telegramId: string, isEdit = false) {
@@ -40,18 +47,18 @@ export function setupBot(): Telegraf {
     const stakeNum = Number(user.stake);
     const sessionActive = wallet && wallet.encryptedPin && wallet.encryptedPin.length > 20;
 
+    const userIsAdmin = isAdminUser(user, telegramId);
+
     // Subscription status calculation
-    const now = new Date();
-    const hasValidSub = user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > now;
     let passStatus = '⛔ Inactive / Expired';
-    if (user.isFreePass) {
+    if (userIsAdmin) {
+      passStatus = '👑 Admin (Free Access)';
+    } else if (user.isFreePass) {
       passStatus = '🆓 Free Pass (Active)';
-    } else if (hasValidSub) {
-      const expStr = new Date(user.subscriptionExpiresAt!).toISOString().split('T')[0];
+    } else if (user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > new Date()) {
+      const expStr = new Date(user.subscriptionExpiresAt).toISOString().split('T')[0];
       passStatus = `✅ Active (expires ${expStr})`;
     }
-
-    const userIsAdmin = await isAdmin(telegramId, user.id);
 
     const text = 
       `⚽ *SportyBet Auto-Bet Engine Dashboard*\n\n` +
@@ -110,7 +117,7 @@ export function setupBot(): Telegraf {
       return ctx.reply('❌ Please start the bot first with /start');
     }
 
-    const userIsAdmin = await isAdmin(telegramId, user.id);
+    const userIsAdmin = isAdminUser(user, telegramId);
 
     // Admin Broadcast text capture
     if (state === 'waiting_broadcast_msg' && userIsAdmin) {
@@ -308,7 +315,7 @@ export function setupBot(): Telegraf {
       return ctx.editMessageText('❌ Please start the bot first with /start').catch(() => {});
     }
 
-    const userIsAdmin = await isAdmin(telegramId, user.id);
+    const userIsAdmin = isAdminUser(user, telegramId);
 
     // --- Admin Callbacks ---
     if (data.startsWith('cb:admin:')) {
@@ -356,7 +363,7 @@ export function setupBot(): Telegraf {
 
         const buttons = users.map(u => [
           Markup.button.callback(
-            `@${u.username || u.telegramId.substring(0, 6)} (${u.isFreePass ? 'Free' : u.isBlocked ? 'Blocked' : 'User'})`,
+            `@${u.username || u.telegramId.substring(0, 6)} (${isAdminUser(u, u.telegramId) ? 'Admin' : u.isFreePass ? 'Free' : u.isBlocked ? 'Blocked' : 'User'})`,
             `cb:admin:user:${u.id}`
           )
         ]);
@@ -385,11 +392,13 @@ export function setupBot(): Telegraf {
 
         const now = new Date();
         const hasSub = target.subscriptionExpiresAt && new Date(target.subscriptionExpiresAt) > now;
+        const targetIsAdmin = isAdminUser(target, target.telegramId);
 
         return ctx.editMessageText(
           `👤 *User Details*\n\n` +
           `Telegram ID: \`${target.telegramId}\`\n` +
           `Username: @${target.username || 'N/A'}\n` +
+          `Role: *${targetIsAdmin ? 'ADMIN' : 'USER'}*\n` +
           `Balance: ₦${Number(target.balance).toFixed(2)}\n` +
           `Stake: ₦${Number(target.stake).toFixed(2)}\n` +
           `Free Pass: *${target.isFreePass ? 'YES' : 'NO'}*\n` +
@@ -432,7 +441,6 @@ export function setupBot(): Telegraf {
           }
         }
 
-        // Return to user details
         return ctx.editMessageText('✅ User entitlement updated successfully.', Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Users', 'cb:admin:users:0')]])).catch(() => {});
       }
 
@@ -801,7 +809,7 @@ export function setupBot(): Telegraf {
   bot.command('admin', async (ctx) => {
     const telegramId = ctx.from.id.toString();
     const user = await prisma.user.findUnique({ where: { telegramId } });
-    const userIsAdmin = await isAdmin(telegramId, user?.id);
+    const userIsAdmin = isAdminUser(user, telegramId);
 
     if (!userIsAdmin) {
       return ctx.reply('❌ Unauthorized access.');

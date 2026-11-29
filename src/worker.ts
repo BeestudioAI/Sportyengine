@@ -2,11 +2,12 @@ import { Queue, Worker } from 'bullmq';
 import { redis, CONFIG, prisma } from './config.js';
 import { twitterScraper } from './services/twitterService.js';
 import { sportyApi } from './services/sportyService.js';
+import { hasActiveSubscription } from './bot.js';
 import { Telegraf } from 'telegraf';
 
 export const betQueue = new Queue('sporty-bet-queue', { connection: redis });
 
-// Background Worker: Polling X handles & executing automated bets with entitlement checks
+// Background Worker: Polling X handles & executing automated bets with unified entitlement check
 export function setupWorker(bot: Telegraf) {
   const worker = new Worker(
     'sporty-bet-queue',
@@ -34,14 +35,10 @@ export function setupWorker(bot: Telegraf) {
 
       const totalOdds = shareResult.totalOdds || 1.0;
 
-      // 3. Process each subscriber with entitlement check
+      // 3. Process each subscriber with unified entitlement check
       for (const sub of subscriptions) {
         const user = sub.user;
-
-        // Entitlement check: not blocked AND (free pass OR active subscription)
-        const now = new Date();
-        const hasValidSub = user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > now;
-        const isEntitled = !user.isBlocked && (user.isFreePass || hasValidSub);
+        const isEntitled = hasActiveSubscription(user, user.telegramId);
 
         if (!isEntitled) {
           console.log(`[Worker] User ${user.telegramId} subscription expired or blocked. Skipping.`);
