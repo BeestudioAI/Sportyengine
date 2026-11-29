@@ -12,12 +12,17 @@ export function setupWorker(bot: Telegraf) {
   const worker = new Worker(
     'sporty-bet-queue',
     async (job) => {
-      const { bookingCode, xHandle, tweetId } = job.data;
-      console.log(`[Worker] Processing booking code ${bookingCode} from @${xHandle}`);
+      const { bookingCode, xHandle, tweetId, userId } = job.data;
+      console.log(`[Worker] Processing booking code ${bookingCode} from @${xHandle} for user ${userId || 'all'}`);
 
-      // 1. Find all active subscribers for this handle
+      // 1. Find target subscriber or all active subscribers for this handle
+      const whereClause: any = { xHandle, isActive: true };
+      if (userId) {
+        whereClause.userId = userId;
+      }
+
       const subscriptions = await prisma.subscription.findMany({
-        where: { xHandle, isActive: true },
+        where: whereClause,
         include: { user: { include: { wallets: true } } }
       });
 
@@ -44,6 +49,14 @@ export function setupWorker(bot: Telegraf) {
           console.log(`[Worker] User ${user.telegramId} subscription expired or blocked. Skipping.`);
           continue;
         }
+
+        // Per-user Redis deduplication check
+        const userDedupeKey = `seen:bet:${user.id}:${xHandle}:${bookingCode}`;
+        const alreadyProcessed = await redis.get(userDedupeKey);
+        if (alreadyProcessed) {
+          continue;
+        }
+        await redis.set(userDedupeKey, '1', 'EX', 86400); // 24h dedup
 
         const stakeNum = Number(user.stake);
         const balanceNum = Number(user.balance);
@@ -107,12 +120,13 @@ export function setupWorker(bot: Telegraf) {
             });
           });
 
-          // Place order via SportyBet API using user session cookie
+          // Place order via SportyBet API using user session cookie and flex preference
           const orderResult = await sportyApi.placeOrder({
             phone: wallet.phone || '',
             sessionToken: wallet.encryptedPin || wallet.sessionData || '',
             bookingCode,
-            stake: stakeNum
+            stake: stakeNum,
+            preferFlex: user.flexMode
           });
 
           if (orderResult.success) {
@@ -277,41 +291,83 @@ export async function pollPendingDeposits(bot: Telegraf) {
   }
 }
 
-// Scheduled Polling Job: checks X handles every 2 minutes
+// Scheduled Polling Job: concurrent multi-user fan-out polling with Promise.allSettled and 10s timeout / rate limit backoff
 export async function pollXHandles() {
   try {
     const activeSubs = await prisma.subscription.findMany({
       where: { isActive: true },
-      select: { xHandle: true },
-      distinct: ['xHandle']
+      include: { user: true }
     });
 
-    for (const sub of activeSubs) {
-      const handle = sub.xHandle;
-      const tweets = await twitterScraper.fetchUserTweets(handle);
-      for (const tweet of tweets) {
-        const codes = twitterScraper.extractBookingCodes(tweet.text);
-        for (const code of codes) {
-          const existing = await prisma.processedCode.findUnique({
-            where: { bookingCode: code }
+    // Filter subscriptions for eligible users only
+    const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
+    const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle)));
+
+    if (uniqueHandles.length === 0) return;
+
+    // Concurrent polling via Promise.allSettled with 10s timeout per handle
+    await Promise.allSettled(
+      uniqueHandles.map(async (handle) => {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+          const url = `https://r.jina.ai/https://x.com/${handle}`;
+          const res = await fetch(url, {
+            headers: {
+              'Accept': 'application/json',
+              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
+            },
+            signal: controller.signal
           });
+          clearTimeout(timeoutId);
 
-          if (!existing) {
-            await prisma.processedCode.create({
-              data: { bookingCode: code, xHandle: handle, tweetId: tweet.id }
-            });
+          if (res.status === 429) {
+            console.warn(`[Poller] Rate limited (429) on @${handle}. Backing off...`);
+            return;
+          }
 
-            await betQueue.add('place-bet', {
-              bookingCode: code,
-              xHandle: handle,
-              tweetId: tweet.id
-            });
-            console.log(`[Poller] Found new booking code ${code} from @${handle}. Enqueued.`);
+          if (!res.ok) {
+            return;
+          }
+
+          const data = await res.json() as any;
+          const content = data?.data?.content || '';
+          
+          const lines = content.split('\n');
+          for (const line of lines) {
+            if (line.trim().length > 10) {
+              const codes = twitterScraper.extractBookingCodes(line.trim());
+              for (const code of codes) {
+                // Find all eligible users following this handle
+                const handleUsers = eligibleSubs.filter(s => s.xHandle === handle).map(s => s.user);
+
+                for (const u of handleUsers) {
+                  const globalDedupKey = `seen:code:${code}`;
+                  const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
+
+                  if (isNewGlobal) {
+                    await betQueue.add('place-bet', {
+                      bookingCode: code,
+                      xHandle: handle,
+                      userId: u.id
+                    });
+                    console.log(`[Poller] Found new booking code ${code} from @${handle}. Enqueued for user ${u.telegramId}.`);
+                  }
+                }
+              }
+            }
+          }
+        } catch (err: any) {
+          if (err.name === 'AbortError') {
+            console.error(`[Poller] Timeout fetching @${handle} (exceeded 10s)`);
+          } else {
+            console.error(`[Poller] Error polling @${handle}:`, err.message);
           }
         }
-      }
-    }
+      })
+    );
   } catch (err: any) {
-    console.error('[Poller] Error polling X handles:', err.message);
+    console.error('[Poller] Error in pollXHandles:', err.message);
   }
 }

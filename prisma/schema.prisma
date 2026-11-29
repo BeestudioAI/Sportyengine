@@ -17,6 +17,7 @@ model User {
   role                  String       @default("USER") // USER, ADMIN
   isBlocked             Boolean      @default(false)
   isFreePass            Boolean      @default(false)
+  flexMode              Boolean      @default(false) // Optional Flex/Cut option preference
   subscriptionPlan      String?      // e.g. "MONTHLY_1000"
   subscriptionExpiresAt DateTime?
   totalBetsPlaced       Int          @default(0)

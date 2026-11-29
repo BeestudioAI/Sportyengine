@@ -64,16 +64,22 @@ export class SportyBetAPI {
     stake: number;
     phone: string;
     sessionToken?: string;
+    preferFlex?: boolean;
   }): Promise<PlaceOrderResult> {
     try {
       const url = `${this.baseUrl}/orders/order`;
-      const body = {
+      const body: Record<string, any> = {
         bookingCode: params.bookingCode,
         stake: params.stake,
         autoOddsChange: 1, // Accept odds changes
         clientType: 'web',
         p: 'web'
       };
+
+      // Optional FlexiBet / Cut preference if requested (only applied by SportyBet when ticket qualifies)
+      if (params.preferFlex) {
+        body.flex = true;
+      }
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -90,13 +96,25 @@ export class SportyBetAPI {
         headers['cookie'] = params.sessionToken;
       }
 
-      const res = await fetch(url, {
+      let res = await fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body)
       });
 
-      const data: any = await res.json();
+      let data: any = await res.json();
+
+      // Safe fallback: if flex flag caused rejection (e.g., ticket ineligible), retry once without flex
+      if (params.preferFlex && data && data.bizCode !== 0 && data.code !== 0) {
+        delete body.flex;
+        res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body)
+        });
+        data = await res.json();
+      }
+
       // SportyBet order placement response: { bizCode: 0, data: { orderId: "...", potentialWin: 250.00 } }
       if (data && (data.bizCode === 0 || data.code === 0)) {
         const orderData = data.data || {};

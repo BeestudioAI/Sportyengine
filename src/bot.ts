@@ -64,6 +64,7 @@ export function setupBot(): Telegraf {
       `👤 User: *@${user.username || telegramId}*\n` +
       `💎 Pass Status: *${passStatus}*\n` +
       `🎯 Default Stake: *₦${stakeNum.toFixed(2)}* per bet\n` +
+      `🎛️ Flex Preference: *${user.flexMode ? '🟢 ON' : '🔴 OFF'}*\n` +
       `📱 SportyBet Phone: *${wallet?.phone || 'Not Linked'}*\n` +
       `🔑 Session Status: *${sessionActive ? '🟢 Active' : '🔴 Missing / Expired'}*\n` +
       `📡 Followed Handles: *${user.subscriptions.length}*\n` +
@@ -72,10 +73,11 @@ export function setupBot(): Telegraf {
 
     const keyboardRows = [
       [Markup.button.callback('💎 Subscribe / Renew (₦1k/30d)', 'cb:subscribe')],
-      [Markup.button.callback('🎯 Set Stake', 'cb:stake'), Markup.button.callback('📡 Handles', 'cb:handles')],
-      [Markup.button.callback('➕ Follow Handle', 'cb:follow'), Markup.button.callback('📱 Link Phone', 'cb:wallet')],
-      [Markup.button.callback('🔑 Update Session', 'cb:session'), Markup.button.callback('🧪 Test Code', 'cb:testbet')],
-      [Markup.button.callback('❓ Help & Guide', 'cb:help'), Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
+      [Markup.button.callback('🎯 Set Stake', 'cb:stake'), Markup.button.callback(user.flexMode ? '🎛️ Flex: ON' : '🎛️ Flex: OFF', 'cb:toggleflex')],
+      [Markup.button.callback('📡 Handles', 'cb:handles'), Markup.button.callback('➕ Follow Handle', 'cb:follow')],
+      [Markup.button.callback('📱 Link Phone', 'cb:wallet'), Markup.button.callback('🔑 Update Session', 'cb:session')],
+      [Markup.button.callback('🧪 Test Code', 'cb:testbet'), Markup.button.callback('❓ Help & Guide', 'cb:help')],
+      [Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
     ];
 
     if (userIsAdmin) {
@@ -533,6 +535,14 @@ export function setupBot(): Telegraf {
           ])
         }
       ).catch(() => {});
+    }
+
+    if (data === 'cb:toggleflex') {
+      const updated = await prisma.user.update({
+        where: { telegramId },
+        data: { flexMode: !user.flexMode }
+      });
+      return renderDashboard(ctx, telegramId, true);
     }
 
     if (data === 'cb:stake') {
