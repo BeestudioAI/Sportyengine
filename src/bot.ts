@@ -240,5 +240,55 @@ export function setupBot(): Telegraf {
     );
   });
 
+  // /session <cookie>
+  bot.command('session', async (ctx) => {
+    const telegramId = ctx.from.id.toString();
+    const args = ctx.message.text.split(' ').slice(1);
+    const cookie = args.join(' ').trim();
+    if (!cookie) {
+      return ctx.reply('❌ Usage: `/session <SPORTY_SESSION_COOKIE>`', { parse_mode: 'Markdown' });
+    }
+
+    const user = await prisma.user.findUnique({ where: { telegramId } });
+    if (!user) return ctx.reply('❌ Please start the bot first with /start');
+
+    await prisma.wallet.updateMany({
+      where: { userId: user.id },
+      data: { encryptedPin: cookie } // storing session cookie in encryptedPin field for live API auth
+    });
+
+    await ctx.reply('✅ SportyBet session cookie updated successfully!', { parse_mode: 'Markdown' });
+  });
+
+  // /testbet <booking_code> (Admin-only or user test)
+  bot.command('testbet', async (ctx) => {
+    const telegramId = ctx.from.id.toString();
+    const args = ctx.message.text.split(' ').slice(1);
+    const bookingCode = args[0]?.toUpperCase().trim();
+
+    if (!bookingCode || bookingCode.length < 6) {
+      return ctx.reply('❌ Usage: `/testbet <booking_code>` (e.g. `/testbet ABC123`)', { parse_mode: 'Markdown' });
+    }
+
+    await ctx.reply(`🔍 Resolving booking code *${bookingCode}* against SportyBet API...`, { parse_mode: 'Markdown' });
+
+    const result = await sportyApi.resolveShareCode(bookingCode);
+    if (!result.success) {
+      return ctx.reply(`❌ Failed to resolve booking code *${bookingCode}*:\n\`${result.error || 'Unknown error'}\``, { parse_mode: 'Markdown' });
+    }
+
+    const odds = result.totalOdds || 0;
+    const outcomesCount = result.outcomes?.length || 0;
+
+    await ctx.reply(
+      `✅ *Booking Code Resolved Successfully!*\n\n` +
+      `📦 Code: \`${bookingCode}\`\n` +
+      `🔢 Outcomes: *${outcomesCount}* selections\n` +
+      `📈 Total Odds: *${odds.toFixed(2)}*\n\n` +
+      `🟢 API & Cloudflare CDN connection verified.`,
+      { parse_mode: 'Markdown' }
+    );
+  });
+
   return bot;
 }
