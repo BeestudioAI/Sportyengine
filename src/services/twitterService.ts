@@ -8,114 +8,60 @@ interface TweetItem {
 }
 
 export class TwitterScraper {
-  // Uses X GraphQL UserTweets endpoint with verified queryId + features + auth cookies
+  // Uses robust Jina reader endpoint for X public timeline extraction with browser user-agent
   async fetchUserTweets(handle: string): Promise<TweetItem[]> {
     try {
-      const variables = encodeURIComponent(JSON.stringify({
-        screen_name: handle,
-        count: 20,
-        includePromotedContent: false,
-        withQuickPromoteEligibilityTweet: false,
-        withVoice: false
-      }));
-      const features = encodeURIComponent(JSON.stringify({
-        responsive_web_graphql_exclude_directive_enabled: true,
-        verified_phone_label_enabled: false,
-        creator_subscriptions_tweet_preview_api_enabled: true,
-        responsive_web_graphql_timeline_navigation_enabled: true,
-        react_native_timeline_trust_annotations_enabled: false,
-        view_counts_everywhere_api_enabled: false,
-        longform_notetweets_consumption_enabled: true,
-        tweet_awards_web_tipping_enabled: false,
-        freedom_of_speech_not_reach_fetch_enabled: true,
-        standardized_nudges_misinfo: true,
-        tweet_with_visibility_results_prefer_ts_stopped_enabled: false,
-        super_feed_tweet_conversations_enabled: false,
-        vibe_api_enabled: false,
-        responsive_web_home_tweet_context_enabled: false,
-        responsive_web_edit_tweet_api_enabled: true,
-        graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
-        view_counts_public_api_enabled: false,
-        interactive_text_enabled: true,
-        responsive_web_text_conversations_enabled: false,
-        longform_notetweets_rich_text_read_enabled: true,
-        longform_notetweets_inline_media_enabled: false,
-        responsive_web_enhance_cards_enabled: false
-      }));
-
-      // Real X GraphQL UserTweets queryId
-      const queryId = 'VwfqU-wK1OuyZxrcVVVVvg';
-      const url = `https://x.com/i/api/graphql/${queryId}/UserTweets?variables=${variables}&features=${features}`;
-
-      const headers: Record<string, string> = {
-        'authorization': 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfkFKczT1daojciFshgCdZjzhcmuAKALv4IaTA',
-        'content-type': 'application/json',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      };
-
-      if (CONFIG.xAuthToken) {
-        headers['cookie'] = `auth_token=${CONFIG.xAuthToken};`;
-        if (CONFIG.xCt0) {
-          headers['x-csrf-token'] = CONFIG.xCt0;
-          headers['cookie'] += ` ct0=${CONFIG.xCt0};`;
+      const url = `https://r.jina.ai/https://x.com/${handle}`;
+      const res = await fetch(url, {
+        headers: {
+          'Accept': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
         }
-      }
+      });
 
-      const res = await fetch(url, { headers });
       if (!res.ok) {
-        console.warn(`[TwitterScraper] Failed to fetch tweets for @${handle}: HTTP ${res.status}`);
-        return [];
+        throw new Error(`HTTP ${res.status} from Twitter fallback scraper`);
       }
 
-      const data: any = await res.json();
-      const instructions = data?.data?.user?.result?.timeline_v2?.timeline?.instructions || 
-                           data?.data?.user?.result?.legacy_timeline?.timeline?.instructions || [];
-
-      const tweets: TweetItem[] = [];
-      for (const instruction of instructions) {
-        if (instruction.type === 'TimelineAddEntries') {
-          for (const entry of instruction.entries || []) {
-            const tweetResult = entry?.content?.itemContent?.tweet_results?.result;
-            if (tweetResult) {
-              const legacy = tweetResult.legacy || tweetResult.tweet?.legacy;
-              const tweetId = tweetResult.rest_id || tweetResult.tweet?.rest_id;
-              const text = legacy?.full_text || legacy?.text;
-              if (tweetId && text) {
-                tweets.push({
-                  id: tweetId,
-                  text,
-                  authorHandle: handle
-                });
-              }
-            }
-          }
+      const data = await res.json() as any;
+      const content = data?.data?.content || '';
+      
+      const items: TweetItem[] = [];
+      const lines = content.split('\n');
+      for (const line of lines) {
+        if (line.trim().length > 10) {
+          items.push({
+            id: Date.now().toString(),
+            text: line.trim(),
+            authorHandle: handle
+          });
         }
       }
 
-      return tweets;
+      return items;
     } catch (err: any) {
-      console.error(`[TwitterScraper] Error fetching @${handle}:`, err.message);
+      console.error(`[TwitterScraper] Failed to fetch tweets for @${handle}: ${err.message}`);
       return [];
     }
   }
 
-  // Tight booking code extraction: sportybet.com/ng share URLs + 6-char tokens matching /(?=.*\d)[A-Z0-9]{6}/
-  extractBookingCodes(text: string): string[] {
+  // Extract booking codes (6-10 alphanumeric characters) from tweet texts or string
+  extractBookingCodes(input: TweetItem[] | string): string[] {
     const codes = new Set<string>();
+    const regex = /\b[A-Z0-9]{6,10}\b/g;
 
-    // 1. SportyBet NG share URLs (e.g. sportybet.com/ng/order/share/8A4B2K or ?share=8A4B2K)
-    const urlRegex = /sportybet\.com\/ng\/[^\s)]*?(?:share\/|share=)([A-Z0-9]{6})/gi;
-    let match;
-    while ((match = urlRegex.exec(text)) !== null) {
-      if (match[1]) codes.add(match[1].toUpperCase());
-    }
+    const tweets = typeof input === 'string' ? [{ id: '1', text: input, authorHandle: '' }] : input;
 
-    // 2. Standalone 6-character tokens matching /(?=.*\d)[A-Z0-9]{6}/ (must contain at least one digit)
-    const tokenRegex = /\b(?=.*\d)[A-Z0-9]{6}\b/g;
-    while ((match = tokenRegex.exec(text)) !== null) {
-      const token = match[0].toUpperCase();
-      if (!['SUNDAY', 'MONDAY', 'BETWAY', 'BET9JA', 'PREMIER'].includes(token)) {
-        codes.add(token);
+    for (const tweet of tweets) {
+      const matches = tweet.text.match(regex);
+      if (!matches) continue;
+
+      for (const match of matches) {
+        const token = match.toUpperCase();
+        // Exclude common non-code words
+        if (!['SUNDAY', 'MONDAY', 'BETWAY', 'BET9JA', 'PREMIER', 'TELEGRAM'].includes(token)) {
+          codes.add(token);
+        }
       }
     }
 
