@@ -224,13 +224,23 @@ export function setupBot(): Telegraf {
       const resMsg = await ctx.reply(`🔍 Resolving booking code *${bookingCode}* against SportyBet API...`, { parse_mode: 'Markdown' });
       const result = await sportyApi.resolveShareCode(bookingCode);
       if (!result.success) {
-        return ctx.telegram.editMessageText(
-          ctx.chat.id,
-          resMsg.message_id,
-          undefined,
-          `❌ Failed to resolve booking code *${bookingCode}*:\n\`${result.error || 'Unknown error'}\``,
-          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
-        );
+        try {
+          return await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            resMsg.message_id,
+            undefined,
+            `❌ Failed to resolve booking code *${bookingCode}*:\n\`${result.error || 'Unknown error'}\``,
+            { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+          );
+        } catch (e) {
+          return await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            resMsg.message_id,
+            undefined,
+            `❌ Failed to resolve booking code ${bookingCode}:\n${result.error || 'Unknown error'}`,
+            Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]])
+          );
+        }
       }
 
       const odds = result.totalOdds || 0;
@@ -244,17 +254,31 @@ export function setupBot(): Telegraf {
 
       const wallet = fullUser?.wallets[0];
       if (!wallet || (!wallet.encryptedPin && !wallet.sessionData)) {
-        return ctx.telegram.editMessageText(
-          ctx.chat.id,
-          resMsg.message_id,
-          undefined,
-          `✅ *Booking Code Resolved Successfully!*\n\n` +
-          `📦 Code: \`${bookingCode}\`\n` +
-          `🔢 Outcomes: *${outcomesCount}* selections\n` +
-          `📈 Total Odds: *${odds.toFixed(2)}*\n\n` +
-          `⚠️ *Test order not placed:* No active SportyBet session cookie linked. Use \`/session <cookie>\` first.`,
-          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
-        );
+        try {
+          return await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            resMsg.message_id,
+            undefined,
+            `✅ *Booking Code Resolved Successfully!*\n\n` +
+            `📦 Code: \`${bookingCode}\`\n` +
+            `🔢 Outcomes: *${outcomesCount}* selections\n` +
+            `📈 Total Odds: *${odds.toFixed(2)}*\n\n` +
+            `⚠️ *Test order not placed:* No active SportyBet session cookie linked. Use \`/session <cookie>\` first.`,
+            { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+          );
+        } catch (e) {
+          return await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            resMsg.message_id,
+            undefined,
+            `✅ Booking Code Resolved Successfully!\n\n` +
+            `📦 Code: ${bookingCode}\n` +
+            `🔢 Outcomes: ${outcomesCount} selections\n` +
+            `📈 Total Odds: ${odds.toFixed(2)}\n\n` +
+            `⚠️ Test order not placed: No active SportyBet session cookie linked. Use /session <cookie> first.`,
+            Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]])
+          );
+        }
       }
 
       const stakeNum = Number(fullUser.stake || 50);
@@ -270,16 +294,29 @@ export function setupBot(): Telegraf {
       });
 
       if (!orderResult.success) {
-        return ctx.telegram.editMessageText(
-          ctx.chat.id,
-          resMsg.message_id,
-          undefined,
-          `❌ *Test Bet Placement Failed*\n\n` +
-          `📦 Code: \`${bookingCode}\`\n` +
-          `📈 Odds: *${odds.toFixed(2)}*\n` +
-          `🛑 SportyBet Error: \`${orderResult.error || 'Order rejected by API'}\``,
-          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
-        );
+        try {
+          return await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            resMsg.message_id,
+            undefined,
+            `❌ *Test Bet Placement Failed*\n\n` +
+            `📦 Code: \`${bookingCode}\`\n` +
+            `📈 Odds: *${odds.toFixed(2)}*\n` +
+            `🛑 SportyBet Error: \`${orderResult.error || 'Order rejected by API'}\``,
+            { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+          );
+        } catch (e) {
+          return await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            resMsg.message_id,
+            undefined,
+            `❌ Test Bet Placement Failed\n\n` +
+            `📦 Code: ${bookingCode}\n` +
+            `📈 Odds: ${odds.toFixed(2)}\n` +
+            `🛑 SportyBet Error: ${orderResult.error || 'Order rejected by API'}`,
+            Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]])
+          );
+        }
       }
 
       // Record BetRecord & Bet
@@ -306,18 +343,33 @@ export function setupBot(): Telegraf {
         })
       ]);
 
-      return ctx.telegram.editMessageText(
-        ctx.chat.id,
-        resMsg.message_id,
-        undefined,
-        `✅ *Test Bet Placed Successfully!*\n\n` +
-        `📦 Code: \`${bookingCode}\`\n` +
-        `📈 Total Odds: *${odds.toFixed(2)}*\n` +
-        `💵 Stake: *₦${stakeNum.toFixed(2)}*\n` +
-        `🏆 Potential Win: *₦{(stakeNum * odds).toFixed(2)}*\n` +
-        `🆔 Order ID: \`${orderResult.orderId}\``,
-        { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
-      );
+      try {
+        return await ctx.telegram.editMessageText(
+          ctx.chat.id,
+          resMsg.message_id,
+          undefined,
+          `✅ *Test Bet Placed Successfully!*\n\n` +
+          `📦 Code: \`${bookingCode}\`\n` +
+          `📈 Total Odds: *${odds.toFixed(2)}*\n` +
+          `💵 Stake: *₦${stakeNum.toFixed(2)}*\n` +
+          `🏆 Potential Win: *₦${(stakeNum * odds).toFixed(2)}*\n` +
+          `🆔 Order ID: \`${orderResult.orderId}\``,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      } catch (e) {
+        return await ctx.telegram.editMessageText(
+          ctx.chat.id,
+          resMsg.message_id,
+          undefined,
+          `✅ Test Bet Placed Successfully!\n\n` +
+          `📦 Code: ${bookingCode}\n` +
+          `📈 Total Odds: ${odds.toFixed(2)}\n` +
+          `💵 Stake: ₦${stakeNum.toFixed(2)}\n` +
+          `🏆 Potential Win: ₦${(stakeNum * odds).toFixed(2)}\n` +
+          `🆔 Order ID: ${orderResult.orderId}`,
+          Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]])
+        );
+      }
     }
 
     await redis.del(stateKey);
