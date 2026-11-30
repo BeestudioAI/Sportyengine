@@ -653,11 +653,17 @@ export class SportyBetAPI {
       'referer': 'https://www.sportybet.com/ng/m/'
     };
 
+    const cookieLen = cookieHeader ? cookieHeader.length : 0;
+    const hasSessionToken = Boolean(cookieHeader && (cookieHeader.includes('session') || cookieHeader.includes('access_token') || cookieHeader.includes('sid') || cookieHeader.includes('token') || cookieHeader.includes('=')));
+    console.log(`[SportyBetAPI] placeOrder request -> cookieLen=${cookieLen}, hasSessionToken=${hasSessionToken}`);
+
     if (cookieHeader && cookieHeader.toLowerCase() !== 'undefined' && cookieHeader.toLowerCase() !== 'null') {
+      headers['Cookie'] = cookieHeader;
       headers['cookie'] = cookieHeader;
       if (!cookieHeader.includes('=') && !cookieHeader.includes(';')) {
         headers['authorization'] = `Bearer ${cookieHeader}`;
         headers['x-token'] = cookieHeader;
+        headers['Authorization'] = `Bearer ${cookieHeader}`;
       }
     }
 
