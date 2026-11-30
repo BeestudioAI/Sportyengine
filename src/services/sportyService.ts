@@ -393,6 +393,14 @@ export class SportyBetAPI {
     let data: any = null;
     try { data = JSON.parse(rawText); } catch (e) {}
 
+    if (status === 401 || data?.code === 401 || data?.bizCode === 401) {
+      return {
+        success: false,
+        error: 'SportyBet session expired (HTTP 401) — tap Update Session in the bot menu to paste a fresh cookie.',
+        raw: data || rawText
+      };
+    }
+
     const bizCode = data?.bizCode ?? data?.code;
     const isSuccessBiz = (bizCode === 0 || bizCode === '0' || bizCode === 10000 || bizCode === '10000') && (data?.success !== false);
     const hasDataSuccess = data?.success === true;
