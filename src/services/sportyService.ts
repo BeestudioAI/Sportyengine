@@ -486,7 +486,7 @@ export class SportyBetAPI {
     }
 
     const ticket = shareRes.raw.data.ticket || shareRes.raw.data || {};
-    const stakeMinor = Math.round(params.stake * 100);
+    const stakeMinor = Math.round(params.stake * 10000);
 
     const rawSelections = ticket.selections || ticket.outcomes || shareRes.outcomes || [];
     const unavailableOutcomes = shareRes.raw?.data?.unavailableOutcomes || shareRes.raw?.unavailableOutcomes || ticket.unavailableOutcomes || [];
@@ -556,23 +556,28 @@ export class SportyBetAPI {
       }
 
       if (isNaN(oddsVal) || oddsVal <= 1.0) {
-        throw new Error(`Invalid or missing odds for selection #${idx + 1}`);
+        throw new Error(`One or more selections in this booking code are closed/unavailable (odds <= 1.00)`);
       }
 
       const prodId = Number(s.productId || 3);
       if (prodId === 1 || prodId === 3) hasPrematch = true;
       if (prodId === 2) hasLive = true;
 
+      const marketIdVal = String(s.marketId || s.market?.id || '');
+      const outcomeIdVal = String(s.outcomeId || s.outcomeInfo?.id || s.id || '');
+      const specifierVal = String(s.specifier || s.specifiers || s.market?.specifier || '');
+      const selectionUniqueId = `uof:${prodId}/${s.sportId || 'sr:sport:1'}/${marketIdVal}/${outcomeIdVal}${specifierVal ? '?' + specifierVal : ''}`;
+
       mappedSelections.push({
-        id: s.id || s.selectionId || String(idx + 1),
+        eventId: evId,
+        id: selectionUniqueId,
         odds: String(oddsVal),
         probability: Number(s.probability || 0.5),
-        marketId: String(s.marketId || ''),
-        specifier: String(s.specifier || s.specifiers || ''),
-        outcomeId: String(s.outcomeId || ''),
-        eventId: evId,
-        productId: prodId,
-        sportId: s.sportId || 'sr:sport:1'
+        banker: false,
+        isRelatedBet: Boolean(s.isRelatedBet),
+        betPosition: Number(s.betPosition || 0),
+        betBuilder: s.betBuilder || undefined,
+        searchBar: Boolean(s.searchBar)
       });
     }
 
@@ -617,6 +622,7 @@ export class SportyBetAPI {
         selections: mappedSelections,
         bets
       },
+      actualPayAmount: totalStake,
       paymentType: 0,
       totalStake,
       autoOddsChange: 1,
