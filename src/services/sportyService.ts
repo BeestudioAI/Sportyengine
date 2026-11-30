@@ -708,8 +708,14 @@ export class SportyBetAPI {
         });
         const relayData = await relayRes.json() as any;
         const targetStatus = relayData?.status || 200;
+        const targetStatusText = relayData?.statusText || '';
+        const targetHeaders = relayData?.headers || {};
+        const contentType = targetHeaders['content-type'] || targetHeaders['Content-Type'] || 'unknown';
         const targetBody = relayData?.body;
-        if (!targetBody) return { success: false, error: `Relay returned empty response body` };
+        if (!targetBody || (typeof targetBody === 'string' && targetBody.trim() === '')) {
+          console.error(`[SportyBetAPI] Relay returned empty response body (status=${targetStatus}, statusText=${targetStatusText}, content-type=${contentType})`);
+          return { success: false, error: `Relay returned empty response body (status=${targetStatus}, content-type=${contentType})` };
+        }
         const rawText = typeof targetBody === 'string' ? targetBody : JSON.stringify(targetBody);
         const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
         return this.parseSportyOrderResponse(targetStatus, decryptedText, `Relay[${relayUrl}]`);
