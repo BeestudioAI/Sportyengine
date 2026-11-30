@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc && npx prisma generate",
-    "start": "node dist/index.js",
+    "start": "npx prisma db push --accept-data-loss && node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "db:migrate": "npx prisma migrate deploy",
     "db:generate": "npx prisma generate"
