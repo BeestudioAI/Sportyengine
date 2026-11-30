@@ -16,6 +16,7 @@ interface SportyShareResult {
 interface PlaceOrderResult {
   success: boolean;
   orderId?: string;
+  totalOdds?: number;
   potentialWin?: number;
   error?: string;
   raw?: any;
@@ -404,6 +405,7 @@ export class SportyBetAPI {
       return {
         success: true,
         orderId: orderData?.orderId || orderData?.id || `SP-${Date.now()}`,
+        totalOdds: Number(orderData?.totalOdds || orderData?.displayTotalOdds || 1.0),
         potentialWin: Number(orderData?.potentialWin || 0),
         raw: data
       };
@@ -448,6 +450,22 @@ export class SportyBetAPI {
         let odds = Number(rawOdds);
         if (isNaN(odds)) odds = 1.0;
 
+        const outcomes = payload.outcomes || payload.bets || payload.list || ticket.selections || ticket.outcomes || [];
+        let computedOdds = 1.0;
+        if (Array.isArray(outcomes)) {
+          for (const s of outcomes) {
+            const sOdds = Number(s.odds || s.displayOdds || s.price || s.decimalOdds || s.rate || 1.0);
+            if (sOdds > 1.0) {
+              computedOdds *= sOdds;
+            }
+          }
+        }
+        if (computedOdds > 1.0) {
+          if (odds <= 1.0 || computedOdds > odds) {
+            odds = computedOdds;
+          }
+        }
+
         if (odds <= 1.0) {
           for (const key of Object.keys(payload)) {
             const val = Number(payload[key]);
@@ -458,7 +476,6 @@ export class SportyBetAPI {
           }
         }
 
-        const outcomes = payload.outcomes || payload.bets || payload.list || ticket.selections || ticket.outcomes || [];
         return {
           success: true,
           outcomes,
@@ -731,7 +748,12 @@ export class SportyBetAPI {
           const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
           const parsedRes = this.parseSportyOrderResponse(res.status, decryptedText, pUri);
           if (parsedRes.raw?.bizCode === 19414) cipherSessionCache.clear();
-          if (parsedRes.success) return parsedRes;
+          if (parsedRes.success) {
+            const totalOdds = shareRes.totalOdds || parsedRes.totalOdds || 1.0;
+            parsedRes.totalOdds = totalOdds;
+            parsedRes.potentialWin = Number(parsedRes.potentialWin || (params.stake * totalOdds));
+            return parsedRes;
+          }
           lastConfiguredErr = new Error(parsedRes.error);
         } catch (err: any) {
           lastConfiguredErr = new Error(`${pUri} failed: ${err.message}`);
@@ -750,6 +772,11 @@ export class SportyBetAPI {
       const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
       const parsedRes = this.parseSportyOrderResponse(res.status, decryptedText, liveProxy.uri);
       if (parsedRes.raw?.bizCode === 19414) cipherSessionCache.clear();
+      if (parsedRes.success) {
+        const totalOdds = shareRes.totalOdds || parsedRes.totalOdds || 1.0;
+        parsedRes.totalOdds = totalOdds;
+        parsedRes.potentialWin = Number(parsedRes.potentialWin || (params.stake * totalOdds));
+      }
       return parsedRes;
     } catch (err: any) {
       return { success: false, error: `Free proxy pool failed: ${err.message}` };
