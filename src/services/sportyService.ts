@@ -591,7 +591,7 @@ export class SportyBetAPI {
     else if (!hasPrematch && hasLive) subBizType = 2;
 
     const rawOrderType = Number(ticket.orderType);
-    const orderType = (rawOrderType === 1 || rawOrderType === 2 || rawOrderType === 3) ? rawOrderType : (numSelections > 1 ? 2 : 1);
+    const orderType = mappedSelections.length === 1 ? 1 : ((rawOrderType === 1 || rawOrderType === 2 || rawOrderType === 3) ? rawOrderType : 2);
 
     let bets: any[] = [];
     let totalStake = 0;
@@ -606,12 +606,12 @@ export class SportyBetAPI {
       bets = [{ selectedSystems: [numSelections], stake: { value: stakeMinor } }];
       totalStake = stakeMinor;
     } else {
-      bets = mappedSelections.map(() => ({
+      bets = [{
         selectedSystems: [1],
         stake: { value: stakeMinor },
         selectionRefs: [{ selectionIndex: 0 }]
-      }));
-      totalStake = stakeMinor * numSelections;
+      }];
+      totalStake = stakeMinor;
     }
 
     const body: Record<string, any> = {
