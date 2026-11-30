@@ -690,7 +690,7 @@ export class SportyBetAPI {
     const encryptedBody = encryptSportyPayload(plaintextJson, aesKey);
 
     headers['transId'] = transId;
-    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    headers['Content-Type'] = 'application/json;charset=UTF-8';
     headers['Traceid'] = crypto.randomBytes(12).toString('hex');
 
     if (relayUrlEnv && relayUrlEnv.trim().length > 0) {
