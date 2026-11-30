@@ -3,7 +3,7 @@ import cors from 'cors';
 import { CONFIG, prisma } from './config.js';
 import { setupBot } from './bot.js';
 import { paystackService } from './services/paystackService.js';
-import { setupWorker, pollXHandles, pollPendingDeposits } from './worker.js';
+import { setupWorker, pollXHandles, pollPendingDeposits, startBackgroundWorkers } from './worker.js';
 
 const app = express();
 app.use(cors());
@@ -21,9 +21,10 @@ if (CONFIG.telegramToken) {
   bot.launch().then(() => console.log('[Telegram] Bot started successfully'));
 }
 
-// Initialize BullMQ Worker
+// Initialize BullMQ Worker & Background Keep-Alive / Settlement Workers
 const worker = setupWorker(bot);
-console.log('[Worker] BullMQ worker initialized');
+startBackgroundWorkers(bot);
+console.log('[Worker] BullMQ worker & background keep-alive/settlement workers initialized');
 
 // Schedule Polling every 2 minutes for X handles
 setInterval(pollXHandles, 2 * 60 * 1000);

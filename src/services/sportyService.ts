@@ -4,6 +4,32 @@ import { CONFIG } from '../config.js';
 import crypto from 'crypto';
 import CryptoJS from 'crypto-js';
 
+export function encryptPassword(password: string): string {
+  const secret = process.env.ENCRYPTION_KEY || process.env.BOT_TOKEN || 'fallback_secret_key';
+  const key = crypto.createHash('sha256').update(secret).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  let encrypted = cipher.update(password, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const tag = cipher.getAuthTag().toString('hex');
+  return iv.toString('hex') + ':' + tag + ':' + encrypted;
+}
+
+export function decryptPassword(encryptedStr: string): string {
+  const secret = process.env.ENCRYPTION_KEY || process.env.BOT_TOKEN || 'fallback_secret_key';
+  const key = crypto.createHash('sha256').update(secret).digest();
+  const parts = encryptedStr.split(':');
+  if (parts.length !== 3) throw new Error('Invalid encrypted format');
+  const iv = Buffer.from(parts[0], 'hex');
+  const tag = Buffer.from(parts[1], 'hex');
+  const encrypted = parts[2];
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  let decrypted = decipher.update(encrypted, 'hex', 'utf8');
+  decrypted += decipher.final('utf8');
+  return decrypted;
+}
+
 interface SportyShareResult {
   secret?: string;
   success: boolean;
@@ -1099,6 +1125,121 @@ export class SportyBetAPI {
 
     return finalRes;
   }
+
+
+
+  async keepSessionAlive(sessionToken: string): Promise<string> {
+    try {
+      const url = `https://www.sportybet.com/api/ng/pocket/v1/wallet/accountInfo`;
+      const headers: Record<string, string> = {
+        'Cookie': sessionToken,
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/plain, */*'
+      };
+      const res = await this.request(url, { method: 'GET', headers }, null, 10000);
+      const setCookieHeader = res.headers.get('set-cookie');
+      if (setCookieHeader) {
+        // Extract updated cookie or combine
+        return setCookieHeader + '; ' + sessionToken;
+      }
+      return sessionToken;
+    } catch (e) {
+      return sessionToken;
+    }
+  }
+
+  async autoLoginSportyBet(phone: string, passwordPlain: string): Promise<string> {
+    try {
+      const cookieHeader = '';
+      const userAgentHeader = 'Mozilla/5.0';
+      const cipherSession = await getSportyCipherSession(cookieHeader, userAgentHeader, async (cUrl: string, cHeaders: Record<string, string>, cBody: string) => {
+        const res = await this.request(cUrl, { method: 'POST', headers: cHeaders, body: cBody }, null, 10000);
+        return { status: res.status, body: await res.text() };
+      });
+      if (!cipherSession) throw new Error('Failed to obtain cipher session for auto-login');
+
+      const url = `https://www.sportybet.com/api/ng/patron/account/login`;
+      const body = { username: phone, password: passwordPlain };
+      const encryptedBody = encryptSportyPayload(JSON.stringify(body), cipherSession.aesKey);
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json;charset=UTF-8',
+        'Accept': 'application/json, text/plain, */*',
+        'Operid': '2',
+        'Clientid': 'wap',
+        'transId': cipherSession.transId,
+        'Traceid': crypto.randomBytes(12).toString('hex'),
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+      };
+
+      const res = await this.request(url, { method: 'POST', headers, body: encryptedBody }, null, 15000);
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
+        data = JSON.parse(decryptedText);
+      } catch (e) {
+        try { data = JSON.parse(rawText); } catch (err) {}
+      }
+
+      if (data && (data.code === 401 || data.bizCode === 401 || data.message?.includes('SMS') || data.message?.includes('OTP'))) {
+        throw new Error('SMS OTP verification required by SportyBet. Please update session cookie manually via bot menu.');
+      }
+
+      const setCookie = res.headers.get('set-cookie');
+      if (!setCookie) {
+        throw new Error('Login failed or no session cookie returned by SportyBet.');
+      }
+      return setCookie;
+    } catch (err: any) {
+      throw new Error('Auto-login failed: ' + err.message);
+    }
+  }
+
+  async checkTicketStatus(sessionToken: string, orderId: string): Promise<{ winningStatus: number; totalWinnings: number; status: string }> {
+    try {
+      const url = `https://www.sportybet.com/api/ng/orders/order/v2/ticket/detail?orderId=${orderId}`;
+      const headers: Record<string, string> = {
+        'Cookie': sessionToken,
+        'User-Agent': 'Mozilla/5.0',
+        'Accept': 'application/json, text/plain, */*'
+      };
+
+      const res = await this.request(url, { method: 'GET', headers }, null, 10000);
+      const rawText = await res.text();
+      let data: any = {};
+      try { data = JSON.parse(rawText); } catch (e) {}
+
+      let ticket = data?.data?.ticket || data?.ticket || data?.data;
+      if (ticket) {
+        const winningStatus = Number(ticket.winningStatus ?? ticket.winStatus ?? 0);
+        const totalWinnings = Number(ticket.totalWinnings ?? ticket.bonus ?? ticket.winAmount ?? 0);
+        const status = String(ticket.status || 'PENDING');
+        return { winningStatus, totalWinnings, status };
+      }
+
+      // Fallback to ticket list
+      const listUrl = `https://www.sportybet.com/api/ng/orders/order/v2/ticket/list?pageSize=20&pageNum=1`;
+      const listRes = await this.request(listUrl, { method: 'GET', headers }, null, 10000);
+      const listText = await listRes.text();
+      let listData: any = {};
+      try { listData = JSON.parse(listText); } catch (e) {}
+
+      const tickets = listData?.data?.list || listData?.list || [];
+      const found = tickets.find((t: any) => String(t.orderId || t.id) === String(orderId));
+      if (found) {
+        const winningStatus = Number(found.winningStatus ?? found.winStatus ?? 0);
+        const totalWinnings = Number(found.totalWinnings ?? found.bonus ?? found.winAmount ?? 0);
+        const status = String(found.status || 'PENDING');
+        return { winningStatus, totalWinnings, status };
+      }
+
+      return { winningStatus: 0, totalWinnings: 0, status: 'PENDING' };
+    } catch (err: any) {
+      return { winningStatus: 0, totalWinnings: 0, status: 'PENDING' };
+    }
+  }
+
 }
 
 export const sportyApi = new SportyBetAPI();

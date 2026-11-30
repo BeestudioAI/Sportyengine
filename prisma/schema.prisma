@@ -21,6 +21,9 @@ model User {
   subscriptionPlan      String?      // e.g. "MONTHLY_1000"
   subscriptionExpiresAt DateTime?
   totalBetsPlaced       Int          @default(0)
+  sportyPhone           String?
+  sportyPasswordEnc     String?
+  sessionUpdatedAt      DateTime?
   createdAt             DateTime     @default(now())
   updatedAt             DateTime     @updatedAt
 
@@ -35,11 +38,14 @@ model Wallet {
   id           String   @id @default(uuid())
   userId       String
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  provider     String   @default("SportyBetNG")
-  phone        String?
-  encryptedPin String?  // Encrypted SportyBet password/PIN session token
-  sessionData  String?  // JSON cookies / tokens
-  isActive     Boolean  @default(true)
+  provider          String   @default("SportyBetNG")
+  phone             String?
+  encryptedPin      String?  // Encrypted SportyBet password/PIN session token
+  sessionData       String?  // JSON cookies / tokens
+  sportyPhone       String?
+  sportyPasswordEnc String?
+  sessionUpdatedAt  DateTime?
+  isActive          Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }

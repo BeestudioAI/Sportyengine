@@ -557,3 +557,82 @@ export async function pollXHandles() {
     console.error('[X-Poller] Error in pollXHandles:', err.message);
   }
 }
+
+// Background Keep-Alive & Settlement Workers
+export function startBackgroundWorkers(bot: Telegraf) {
+  // 1. Session Keep-Alive Worker (every 15 minutes)
+  setInterval(async () => {
+    try {
+      const wallets = await prisma.wallet.findMany({
+        where: { isActive: true, encryptedPin: { not: null } },
+        include: { user: true }
+      });
+      for (const w of wallets) {
+        if (!w.encryptedPin) continue;
+        try {
+          const freshCookie = await sportyApi.keepSessionAlive(w.encryptedPin);
+          if (freshCookie && freshCookie !== w.encryptedPin) {
+            await prisma.wallet.update({
+              where: { id: w.id },
+              data: { encryptedPin: freshCookie, sessionUpdatedAt: new Date() }
+            });
+            console.log(`[KeepAlive] Refreshed session cookie for user ${w.user.telegramId}`);
+          }
+        } catch (e: any) {
+          console.error(`[KeepAlive] Failed for user ${w.user.telegramId}:`, e.message);
+        }
+      }
+    } catch (err: any) {
+      console.error('[KeepAlive Worker] Error:', err.message);
+    }
+  }, 15 * 60 * 1000);
+
+  // 2. Ticket Settlement Checker (every 5 minutes)
+  setInterval(async () => {
+    try {
+      const pendingBets = await prisma.betRecord.findMany({
+        where: {
+          status: 'PLACED',
+          sportyBetRef: { not: null }
+        },
+        include: { user: true }
+      });
+
+      for (const bet of pendingBets) {
+        if (!bet.sportyBetRef || !bet.user) continue;
+        const wallet = await prisma.wallet.findFirst({
+          where: { userId: bet.userId, isActive: true }
+        });
+        const sessionCookie = wallet?.encryptedPin || wallet?.sessionData;
+        if (!sessionCookie) continue;
+
+        const ticketInfo = await sportyApi.checkTicketStatus(sessionCookie, bet.sportyBetRef);
+        const { winningStatus, totalWinnings } = ticketInfo;
+
+        if (winningStatus === 20 || Number(totalWinnings) > 0) {
+          await prisma.betRecord.update({
+            where: { id: bet.id },
+            data: { status: 'WON' }
+          });
+          const wonMsg = `🎉 *Bet Won!*\n\n📦 Code: \`${bet.bookingCode}\`\n💵 Stake: ₦${bet.stake}\n🏆 Won: *₦${totalWinnings}*\n🆔 Order ID: \`${bet.sportyBetRef}\``;
+          await bot.telegram.sendMessage(bet.user.telegramId, wonMsg, { parse_mode: 'Markdown' }).catch(() => {});
+          console.log(`[Settlement] Bet ${bet.id} marked WON for user ${bet.user.telegramId} (Won: ₦${totalWinnings})`);
+        } else if (winningStatus === 30) {
+          await prisma.betRecord.update({
+            where: { id: bet.id },
+            data: { status: 'LOST' }
+          });
+          console.log(`[Settlement] Bet ${bet.id} marked LOST for user ${bet.user.telegramId}`);
+        } else if (winningStatus === 40) {
+          await prisma.betRecord.update({
+            where: { id: bet.id },
+            data: { status: 'VOID' }
+          });
+          console.log(`[Settlement] Bet ${bet.id} marked VOID for user ${bet.user.telegramId}`);
+        }
+      }
+    } catch (err: any) {
+      console.error('[Settlement Worker] Error:', err.message);
+    }
+  }, 5 * 60 * 1000);
+}

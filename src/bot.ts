@@ -1,6 +1,6 @@
 import { Telegraf, Markup } from 'telegraf';
 import { CONFIG, prisma, redis } from './config.js';
-import { sportyApi } from './services/sportyService.js';
+import { sportyApi, encryptPassword } from './services/sportyService.js';
 
 // Unified helper to check if user is admin
 export function isAdminUser(user: { role?: string | null; telegramId?: string | null } | null, telegramId?: string): boolean {
@@ -76,6 +76,7 @@ export function setupBot(): Telegraf {
       [Markup.button.callback('🎯 Set Stake', 'cb:stake'), Markup.button.callback(user.flexMode ? '🎛️ Flex: ON' : '🎛️ Flex: OFF', 'cb:toggleflex')],
       [Markup.button.callback('📡 Handles', 'cb:handles'), Markup.button.callback('➕ Follow Handle', 'cb:follow')],
       [Markup.button.callback('📱 Link Phone', 'cb:wallet'), Markup.button.callback('🔑 Update Session', 'cb:session')],
+      [Markup.button.callback('🔐 Link Credentials (Auto-Login)', 'cb:linkcreds')],
       [Markup.button.callback('🧪 Test Code', 'cb:testbet'), Markup.button.callback('❓ Help & Guide', 'cb:help')],
       [Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
     ];
