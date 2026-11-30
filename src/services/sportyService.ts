@@ -451,84 +451,123 @@ export class SportyBetAPI {
         if (isNaN(odds)) odds = 1.0;
 
         const liveOutcomes = payload.outcomes || payload.marketOutcomes || [];
-        const selections = ticket.selections || ticket.outcomes || payload.outcomes || [];
+        const rawSelections = ticket.selections || ticket.outcomes || payload.outcomes || [];
+        const validSelections: any[] = [];
 
-        if (Array.isArray(selections)) {
-          for (const sel of selections) {
+        const eventStatusMap = new Map<string, any>();
+        const marketStatusMap = new Map<string, any>();
+        const outcomeOddsMap = new Map<string, any>();
+
+        if (Array.isArray(liveOutcomes)) {
+          for (const ev of liveOutcomes) {
+            const evId = String(ev.eventId || ev.matchId || ev.id || '');
+            const matchStatus = ev.matchStatus;
+            const estimateStart = Number(ev.estimateStartTime || ev.startTime || ev.start || 0);
+            const isStartedOrClosed = (matchStatus && matchStatus !== 'Not start') || (estimateStart > 0 && estimateStart < Date.now());
+            eventStatusMap.set(evId, { isStartedOrClosed, matchStatus });
+
+            const markets = ev.markets || ev.marketList || [];
+            for (const m of markets) {
+              const mId = String(m.marketId || m.id || '');
+              const mStatus = Number(m.status ?? 0);
+              const isMarketSuspended = mStatus !== 0;
+              marketStatusMap.set(`${evId}:${mId}`, isMarketSuspended);
+
+              const mOutcomes = m.outcomes || m.outcomeList || [];
+              for (const o of mOutcomes) {
+                const oId = String(o.outcomeId || o.id || '');
+                const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
+                const isActive = Number(o.isActive ?? 1);
+                const isSuspended = isActive === 0 || o.status !== 0 || oOdds <= 1;
+                outcomeOddsMap.set(`${evId}:${mId}:${oId}`, { odds: oOdds, isSuspended });
+              }
+            }
+          }
+        }
+
+        if (Array.isArray(rawSelections)) {
+          for (const sel of rawSelections) {
             const selEvId = String(sel.eventId || sel.matchId || '');
             const selMarketId = String(sel.marketId || sel.market?.id || '');
             const selOutcomeId = String(sel.outcomeId || sel.outcomeInfo?.id || sel.id || '');
 
-            let foundOdds = 0;
-            if (Array.isArray(liveOutcomes)) {
-              for (const ev of liveOutcomes) {
-                const evId = String(ev.eventId || ev.matchId || ev.id || '');
-                if (evId === selEvId || !selEvId) {
-                  const markets = ev.markets || ev.marketList || [];
-                  for (const m of markets) {
-                    const mId = String(m.marketId || m.id || '');
-                    if (mId === selMarketId || !selMarketId) {
-                      const mOutcomes = m.outcomes || m.outcomeList || [];
-                      for (const o of mOutcomes) {
-                        const oId = String(o.outcomeId || o.id || '');
-                        if (oId === selOutcomeId || oId === sel.id || !selOutcomeId) {
-                          const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
-                          if (oOdds > 1.0) {
-                            foundOdds = oOdds;
-                            break;
-                          }
-                        }
-                      }
-                    }
-                    if (foundOdds > 1.0) break;
+            const evStatus = eventStatusMap.get(selEvId);
+            if (evStatus && evStatus.isStartedOrClosed) continue;
+
+            const isSuspendedMarket = marketStatusMap.get(`${selEvId}:${selMarketId}`);
+            if (isSuspendedMarket) continue;
+
+            let liveOdds = 0;
+            const outcomeInfo = outcomeOddsMap.get(`${selEvId}:${selMarketId}:${selOutcomeId}`);
+            if (outcomeInfo) {
+              if (outcomeInfo.isSuspended) continue;
+              liveOdds = outcomeInfo.odds;
+            }
+
+            if (liveOdds <= 1.0) {
+              for (const [key, val] of outcomeOddsMap.entries()) {
+                if (key.includes(selEvId) && key.includes(selOutcomeId)) {
+                  if (!val.isSuspended && val.odds > 1.0) {
+                    liveOdds = val.odds;
+                    break;
                   }
                 }
-                if (foundOdds > 1.0) break;
               }
             }
 
-            if (foundOdds <= 1.0 && selEvId && selMarketId && selOutcomeId) {
+            if (liveOdds <= 1.0 && selEvId && selMarketId && selOutcomeId) {
               try {
                 const liveFetch = await this.fetchLiveSelectionOdds(selEvId, selMarketId, sel.specifier || sel.specifiers || '', selOutcomeId);
-                if (liveFetch && liveFetch > 1.0) foundOdds = liveFetch;
+                if (liveFetch && liveFetch > 1.0) liveOdds = liveFetch;
               } catch (e) {}
             }
 
-            if (foundOdds > 1.0) {
-              sel.odds = foundOdds;
+            if (liveOdds > 1.0) {
+              sel.odds = liveOdds;
+              validSelections.push(sel);
             } else {
-              sel.odds = Number(sel.odds ?? sel.displayOdds ?? sel.price ?? sel.decimalOdds ?? 1.0);
+              const snapOdds = Number(sel.odds ?? sel.displayOdds ?? sel.price ?? sel.decimalOdds ?? 1.0);
+              if (snapOdds > 1.0 && (!evStatus || !evStatus.isStartedOrClosed)) {
+                sel.odds = snapOdds;
+                validSelections.push(sel);
+              }
             }
           }
+        }
+
+        if (validSelections.length === 0) {
+          return { success: false, error: 'All matches in this booking code have already started or closed.' };
         }
 
         let computedOdds = 1.0;
-        const allItems = selections.length > 0 ? selections : (payload.outcomes || []);
-        if (Array.isArray(allItems)) {
-          for (const s of allItems) {
-            const sOdds = Number(s.odds || s.displayOdds || s.price || s.decimalOdds || 1.0);
-            if (sOdds > 1.0) {
-              computedOdds *= sOdds;
-            }
+        for (const s of validSelections) {
+          const sOdds = Number(s.odds || 1.0);
+          if (sOdds > 1.0) {
+            computedOdds *= sOdds;
           }
         }
-        let finalOdds = computedOdds > 1.0 ? computedOdds : Number(rawOdds);
-        if (isNaN(finalOdds) || finalOdds <= 1.0) finalOdds = computedOdds > 1.0 ? computedOdds : 1.0;
 
-        if (finalOdds <= 1.0) {
-          for (const key of Object.keys(payload)) {
-            const val = Number(payload[key]);
-            if (!isNaN(val) && val > 1.0 && (key.toLowerCase().includes('odd') || key.toLowerCase().includes('rate') || key.toLowerCase().includes('sum'))) {
-              finalOdds = val;
-              break;
-            }
+        if (ticket) {
+          ticket.selections = validSelections;
+          if (validSelections.length === 1) {
+            ticket.orderType = 1;
+            ticket.bets = [{
+              stake: { value: 10000 },
+              selectionRefs: [{ selectionIndex: 0 }]
+            }];
+          } else if (validSelections.length >= 2) {
+            ticket.orderType = 2;
+            ticket.bets = [{
+              selectedSystems: [validSelections.length],
+              stake: { value: 10000 }
+            }];
           }
         }
 
         return {
           success: true,
-          outcomes: selections,
-          totalOdds: finalOdds,
+          outcomes: validSelections,
+          totalOdds: computedOdds > 1.0 ? computedOdds : rawOdds,
           raw: data
         };
       }
@@ -853,59 +892,93 @@ export class SportyBetAPI {
     const fcOutcomes = rawData?.fcOutcomes || rawData?.data?.fcOutcomes;
 
     if (!attemptRes.success && (bizCode === 4510 || bizCode === '4510') && Array.isArray(fcOutcomes) && fcOutcomes.length > 0) {
-      for (const fc of fcOutcomes) {
-        if (fc.productStatus === '900' || (fc.matchStatus && fc.matchStatus !== 'Not start')) {
-          return {
-            success: false,
-            error: 'A match in the booking code has already started or closed.',
-            raw: rawData
-          };
-        }
-      }
+      const validSelections: any[] = [];
+      const fcMap = new Map<string, any>();
 
-      let updatedAny = false;
       for (const fc of fcOutcomes) {
         const fcEvId = String(fc.eventId || fc.matchId || '');
         const fcMarkets = fc.markets || fc.marketList || [];
+        let isSuspendedOrStarted = fc.productStatus === '900' || (fc.matchStatus && fc.matchStatus !== 'Not start');
+
         for (const m of fcMarkets) {
-          const mOutcomes = m.outcomes || m.outcomeList || [];
-          for (const o of mOutcomes) {
-            const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
-            const oId = String(o.outcomeId || o.id || '');
-            if (oOdds > 1.0) {
-              for (const sel of body.ticket.selections) {
-                const selEvId = String(sel.eventId || sel.matchId || '');
-                const selOutcomeId = String(sel.outcomeId || sel.id || '');
-                if (fcEvId && selEvId === fcEvId && oId && (sel.id === oId || sel.id.includes(oId) || selOutcomeId === oId)) {
-                  sel.odds = String(oOdds);
-                  if (o.probability !== undefined) {
-                    sel.probability = o.probability;
-                  }
-                  updatedAny = true;
-                }
-              }
-            }
-          }
+          const mStatus = Number(m.status ?? 0);
+          if (mStatus !== 0) isSuspendedOrStarted = true;
         }
-        // Fallback to top-level fc.odds if markets array wasn't nested
-        if (!updatedAny && fc.odds) {
-          const fcEvId = String(fc.eventId || fc.matchId || '');
-          const fcOutcomeId = String(fc.outcomeId || fc.id || '');
-          for (const sel of body.ticket.selections) {
-            const selEvId = String(sel.eventId || sel.matchId || '');
-            const selOutcomeId = String(sel.outcomeId || sel.id || '');
-            if (fcEvId && selEvId === fcEvId && fcOutcomeId && (sel.id === fcOutcomeId || sel.id.includes(fcOutcomeId) || selOutcomeId === fcOutcomeId)) {
-              sel.odds = String(fc.odds);
-              updatedAny = true;
-            }
-          }
+
+        if (isSuspendedOrStarted) {
+          fcMap.set(fcEvId, { skip: true });
+        } else {
+          fcMap.set(fcEvId, { skip: false, fc });
         }
       }
 
-      if (updatedAny) {
-        console.log('[SportyBetAPI] BizCode 4510 detected with updated fcOutcomes odds. Retrying /orders/order once...');
-        attemptRes = await executeOrderAttempt();
+      for (const sel of body.ticket.selections) {
+        const selEvId = String(sel.eventId || sel.matchId || '');
+        const fcInfo = fcMap.get(selEvId);
+        if (fcInfo && fcInfo.skip) {
+          continue; // filter out started/closed/suspended leg
+        }
+
+        if (fcInfo && !fcInfo.skip && fcInfo.fc) {
+          const fc = fcInfo.fc;
+          const fcMarkets = fc.markets || fc.marketList || [];
+          let matchedOdd = 0;
+          for (const m of fcMarkets) {
+            const mOutcomes = m.outcomes || m.outcomeList || [];
+            for (const o of mOutcomes) {
+              const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
+              const oId = String(o.outcomeId || o.id || '');
+              const selOutcomeId = String(sel.outcomeId || sel.id || '');
+              if (oOdds > 1.0 && (oId && (sel.id === oId || sel.id.includes(oId) || selOutcomeId === oId))) {
+                matchedOdd = oOdds;
+                if (o.probability !== undefined) {
+                  sel.probability = o.probability;
+                }
+                break;
+              }
+            }
+            if (matchedOdd > 1.0) break;
+          }
+
+          if (matchedOdd <= 1.0 && fc.odds) {
+            matchedOdd = Number(fc.odds);
+          }
+
+          if (matchedOdd > 1.0) {
+            sel.odds = String(matchedOdd);
+          }
+        }
+
+        validSelections.push(sel);
       }
+
+      if (validSelections.length === 0) {
+        return { success: false, error: 'All matches in this booking code have already started or closed.' };
+      }
+
+      body.ticket.selections = validSelections;
+      const numValid = validSelections.length;
+
+      if (numValid === 1) {
+        body.orderType = 1;
+        body.ticket.orderType = 1;
+        body.ticket.bets = [{
+          stake: { value: stakeMinor },
+          selectionRefs: [{ selectionIndex: 0 }]
+        }];
+        body.actualPayAmount = stakeMinor;
+      } else if (numValid >= 2) {
+        body.orderType = 2;
+        body.ticket.orderType = 2;
+        body.ticket.bets = [{
+          selectedSystems: [numValid],
+          stake: { value: stakeMinor }
+        }];
+        body.actualPayAmount = stakeMinor;
+      }
+
+      console.log('[SportyBetAPI] BizCode 4510 handled: filtered suspended/started legs, updated odds, retrying /orders/order once...');
+      attemptRes = await executeOrderAttempt();
     }
 
     return attemptRes;
