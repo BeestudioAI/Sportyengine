@@ -575,10 +575,7 @@ export class SportyBetAPI {
         probability: Number(s.probability ?? 0.5),
         banker: false,
         isRelatedBet: Boolean(s.isRelatedBet),
-        betPosition: Number(s.betPosition || 0),
-        betBuilder: s.betBuilder || undefined,
-        searchBar: Boolean(s.searchBar),
-        lfbBoost: false
+        betPosition: Number(s.betPosition || 0)
       });
     }
 
