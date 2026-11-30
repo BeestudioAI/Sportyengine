@@ -605,7 +605,6 @@ export class SportyBetAPI {
       totalStake = stakeMinor;
     } else {
       bets = [{
-        selectedSystems: [1],
         stake: { value: stakeMinor },
         selectionRefs: [{ selectionIndex: 0 }]
       }];
@@ -660,9 +659,6 @@ export class SportyBetAPI {
         headers['Authorization'] = `Bearer ${cookieHeader}`;
       }
     }
-
-    body.clientType = clientIdVal;
-    body.p = clientIdVal;
 
     const relayUrlEnv = process.env.SPORTY_RELAY_URL;
     const userAgentHeader = headers['User-Agent'] || 'Mozilla/5.0';
