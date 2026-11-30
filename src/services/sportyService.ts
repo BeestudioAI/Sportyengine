@@ -572,12 +572,13 @@ export class SportyBetAPI {
         eventId: evId,
         id: selectionUniqueId,
         odds: String(oddsVal),
-        probability: Number(s.probability || 0.5),
+        probability: Number(s.probability ?? 0.5),
         banker: false,
         isRelatedBet: Boolean(s.isRelatedBet),
         betPosition: Number(s.betPosition || 0),
         betBuilder: s.betBuilder || undefined,
-        searchBar: Boolean(s.searchBar)
+        searchBar: Boolean(s.searchBar),
+        lfbBoost: false
       });
     }
 
@@ -623,19 +624,8 @@ export class SportyBetAPI {
         bets
       },
       actualPayAmount: totalStake,
-      paymentType: 0,
-      totalStake,
-      autoOddsChange: 1,
-      acceptChanges: 1,
-      currency: "NGN",
-      clientType: 'wap',
-      p: 'wap',
-      flex: false
+      paymentType: 0
     };
-
-    if (params.preferFlex) {
-      body.flex = true;
-    }
 
     const url = `${this.baseUrl}/orders/order`;
     let cookieHeader = params.sessionToken ? params.sessionToken.trim() : '';
