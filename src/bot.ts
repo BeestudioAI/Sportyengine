@@ -236,15 +236,86 @@ export function setupBot(): Telegraf {
       const odds = result.totalOdds || 0;
       const outcomesCount = result.outcomes?.length || 0;
 
+      // Find user wallet and session
+      const fullUser = await prisma.user.findUnique({
+        where: { telegramId },
+        include: { wallets: true }
+      });
+
+      const wallet = fullUser?.wallets[0];
+      if (!wallet || (!wallet.encryptedPin && !wallet.sessionData)) {
+        return ctx.telegram.editMessageText(
+          ctx.chat.id,
+          resMsg.message_id,
+          undefined,
+          `✅ *Booking Code Resolved Successfully!*\n\n` +
+          `📦 Code: \`${bookingCode}\`\n` +
+          `🔢 Outcomes: *${outcomesCount}* selections\n` +
+          `📈 Total Odds: *${odds.toFixed(2)}*\n\n` +
+          `⚠️ *Test order not placed:* No active SportyBet session cookie linked. Use \`/session <cookie>\` first.`,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      }
+
+      const stakeNum = Number(fullUser.stake || 50);
+      const sessionCookie = wallet.encryptedPin || wallet.sessionData || '';
+
+      // Place actual test order
+      const orderResult = await sportyApi.placeOrder({
+        bookingCode,
+        stake: stakeNum,
+        phone: wallet.phone || '',
+        sessionToken: sessionCookie,
+        preferFlex: fullUser.flexMode
+      });
+
+      if (!orderResult.success) {
+        return ctx.telegram.editMessageText(
+          ctx.chat.id,
+          resMsg.message_id,
+          undefined,
+          `❌ *Test Bet Placement Failed*\n\n` +
+          `📦 Code: \`${bookingCode}\`\n` +
+          `📈 Odds: *${odds.toFixed(2)}*\n` +
+          `🛑 SportyBet Error: \`${orderResult.error || 'Order rejected by API'}\``,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      }
+
+      // Record BetRecord & Bet
+      await prisma.$transaction([
+        prisma.betRecord.create({
+          data: {
+            userId: fullUser.id,
+            bookingCode,
+            handle: 'test-command',
+            stake: stakeNum,
+            status: 'PLACED',
+            sportyBetRef: orderResult.orderId
+          }
+        }),
+        prisma.bet.create({
+          data: {
+            userId: fullUser.id,
+            bookingCode,
+            stake: stakeNum,
+            potentialWin: stakeNum * odds,
+            status: 'PLACED',
+            sportyOrderId: orderResult.orderId
+          }
+        })
+      ]);
+
       return ctx.telegram.editMessageText(
         ctx.chat.id,
         resMsg.message_id,
         undefined,
-        `✅ *Booking Code Resolved Successfully!*\n\n` +
+        `✅ *Test Bet Placed Successfully!*\n\n` +
         `📦 Code: \`${bookingCode}\`\n` +
-        `🔢 Outcomes: *${outcomesCount}* selections\n` +
-        `📈 Total Odds: *${odds.toFixed(2)}*\n\n` +
-        `🟢 API & Cloudflare CDN connection verified.`,
+        `📈 Total Odds: *${odds.toFixed(2)}*\n` +
+        `💵 Stake: *₦${stakeNum.toFixed(2)}*\n` +
+        `🏆 Potential Win: *₦{(stakeNum * odds).toFixed(2)}*\n` +
+        `🆔 Order ID: \`${orderResult.orderId}\``,
         { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
       );
     }
