@@ -204,7 +204,7 @@ export function setupBot(): Telegraf {
       await redis.del(stateKey);
       try { await ctx.deleteMessage(); } catch (e) {}
 
-      const cookie = text;
+      const cookie = text.replace(/^\/session\s+/i, '').replace(/^cookie:\s*/i, '').trim();
       await prisma.wallet.updateMany({
         where: { userId: user.id },
         data: { encryptedPin: cookie }
@@ -984,7 +984,7 @@ export function setupBot(): Telegraf {
   bot.command('session', async (ctx) => {
     const telegramId = ctx.from.id.toString();
     const args = ctx.message.text.split(' ').slice(1);
-    const cookie = args.join(' ').trim();
+    const cookie = args.join(' ').replace(/^\/session\s+/i, '').replace(/^cookie:\s*/i, '').trim();
     if (!cookie) {
       return ctx.reply('❌ Usage: `/session <SPORTY_SESSION_COOKIE>`', { parse_mode: 'Markdown' });
     }

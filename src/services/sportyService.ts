@@ -656,6 +656,7 @@ export class SportyBetAPI {
     const cookieLen = cookieHeader ? cookieHeader.length : 0;
     const hasSessionToken = Boolean(cookieHeader && (cookieHeader.includes('session') || cookieHeader.includes('access_token') || cookieHeader.includes('sid') || cookieHeader.includes('token') || cookieHeader.includes('=')));
     console.log(`[SportyBetAPI] placeOrder request -> cookieLen=${cookieLen}, hasSessionToken=${hasSessionToken}`);
+    console.log('[SportyBetAPI] placeOrder unencrypted payload:', JSON.stringify(body));
 
     if (cookieHeader && cookieHeader.toLowerCase() !== 'undefined' && cookieHeader.toLowerCase() !== 'null') {
       headers['Cookie'] = cookieHeader;
