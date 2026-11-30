@@ -292,6 +292,124 @@ export async function pollPendingDeposits(bot: Telegraf) {
 }
 
 // Scheduled Polling Job: concurrent multi-user fan-out polling with Promise.allSettled and 10s timeout / rate limit backoff
+const inMemoryProcessedImages = new Set<string>();
+
+async function isImageProcessed(imageUrl: string): Promise<boolean> {
+  try {
+    const key = 'seen:image:' + imageUrl;
+    const exists = await redis.get(key);
+    if (exists) return true;
+    if (inMemoryProcessedImages.has(imageUrl)) return true;
+    await redis.set(key, '1', 'EX', 7 * 86400, 'NX');
+    inMemoryProcessedImages.add(imageUrl);
+    return false;
+  } catch (e) {
+    if (inMemoryProcessedImages.has(imageUrl)) return true;
+    inMemoryProcessedImages.add(imageUrl);
+    return false;
+  }
+}
+
+async function callOcrModel(imageUrl: string): Promise<{ modelUsed: string; result: string }> {
+  try {
+    const imgRes = await fetch(imageUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    });
+    if (!imgRes.ok) return { modelUsed: 'none', result: 'NONE' };
+    const buffer = await imgRes.arrayBuffer();
+    const base64Image = Buffer.from(buffer).toString('base64');
+    const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
+
+    const promptText = "Look at this image. If it is a SportyBet betslip or SportyBet 'Bet Successful' receipt, extract ONLY the 6-character uppercase SportyBet booking code (e.g. U83D7Q, N9QVAD, QV1MZQ). If it is Bet9ja, Stake, an advertisement, or has no SportyBet booking code, reply with exact text: NONE";
+
+    // Step A: Gemini Free Tier Pivot
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (geminiKey) {
+      const geminiModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+      for (const gModel of geminiModels) {
+        try {
+          const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + gModel + ':generateContent?key=' + geminiKey;
+          const geminiRes = await fetch(geminiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{
+                parts: [
+                  { text: promptText },
+                  { inline_data: { mime_type: mimeType, data: base64Image } }
+                ]
+              }]
+            })
+          });
+          if (geminiRes.ok) {
+            const geminiData = await geminiRes.json() as any;
+            const text = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            const trimmed = text.trim();
+            if (trimmed && trimmed.toUpperCase() !== 'NONE') {
+              return { modelUsed: 'gemini/' + gModel, result: trimmed };
+            }
+          }
+        } catch (e) {}
+      }
+    }
+
+    // Step B: OpenRouter Free Vision Pivot
+    const openrouterKey = process.env.OPENROUTER_API_KEY;
+    if (openrouterKey) {
+      const openRouterModels = ['openrouter/free', 'google/gemma-4-26b-a4b-it:free', 'nvidia/nemotron-3.5-super-vl:free'];
+      for (const orModel of openRouterModels) {
+        try {
+          const orUrl = 'https://openrouter.ai/api/v1/chat/completions';
+          const orRes = await fetch(orUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + openrouterKey
+            },
+            body: JSON.stringify({
+              model: orModel,
+              messages: [{
+                role: 'user',
+                content: [
+                  { type: 'text', text: promptText },
+                  { type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64Image } }
+                ]
+              }]
+            })
+          });
+          if (orRes.ok) {
+            const orData = await orRes.json() as any;
+            const text = orData?.choices?.[0]?.message?.content || '';
+            const trimmed = text.trim();
+            if (trimmed && trimmed.toUpperCase() !== 'NONE') {
+              return { modelUsed: 'openrouter/' + orModel, result: trimmed };
+            }
+          }
+        } catch (e) {}
+      }
+    }
+
+    return { modelUsed: 'none', result: 'NONE' };
+  } catch (err: any) {
+    return { modelUsed: 'none', result: 'NONE' };
+  }
+}
+
+function isExcludedPost(text: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes('bet9ja') || lower.includes('#bet9jacode') || lower.includes('stake.com');
+}
+
+function isValidSportyCode(token: string): boolean {
+  if (!/^[A-Z0-9]{6}$/.test(token)) return false;
+  const hasLetter = /[A-Z]/.test(token);
+  const hasDigit = /[0-9]/.test(token);
+  if (!hasLetter || !hasDigit) return false;
+  const commonWords = ['SUNDAY', 'MONDAY', 'BETWAY', 'BET9JA', 'PREMIER', 'TELEGRAM', 'WINNER', 'FOOTBALL'];
+  if (commonWords.includes(token)) return false;
+  return true;
+}
+
 export async function pollXHandles() {
   try {
     const activeSubs = await prisma.subscription.findMany({
@@ -299,7 +417,6 @@ export async function pollXHandles() {
       include: { user: true }
     });
 
-    // Filter subscriptions for eligible users only
     const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
     const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle)));
 
@@ -307,7 +424,6 @@ export async function pollXHandles() {
 
     if (uniqueHandles.length === 0) return;
 
-    // Concurrent polling via Promise.allSettled with 10s timeout per handle
     await Promise.allSettled(
       uniqueHandles.map(async (handle) => {
         try {
@@ -318,13 +434,13 @@ export async function pollXHandles() {
           const res = await fetch(url, {
             headers: {
               'Accept': 'application/json',
-              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
+              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+              'X-Retain-Images': 'all',
+              'X-With-Images-Summary': 'true'
             },
             signal: controller.signal
           });
           clearTimeout(timeoutId);
-
-          console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}`);
 
           if (res.status === 429) {
             console.warn(`[Poller] Rate limited (429) on @${handle}. Backing off...`);
@@ -338,125 +454,7 @@ export async function pollXHandles() {
           const data = await res.json() as any;
           const content = data?.data?.content || '';
 
-          function isExcludedPost(text: string): boolean {
-            const lower = text.toLowerCase();
-            return lower.includes('bet9ja') || lower.includes('#bet9jacode') || lower.includes('stake.com');
-          }
-
-          function isValidSportyCode(token: string): boolean {
-            if (!/^[A-Z0-9]{6}$/.test(token)) return false;
-            const hasLetter = /[A-Z]/.test(token);
-            const hasDigit = /[0-9]/.test(token);
-            if (!hasLetter || !hasDigit) return false;
-            const commonWords = ['SUNDAY', 'MONDAY', 'BETWAY', 'BET9JA', 'PREMIER', 'TELEGRAM', 'WINNER', 'FOOTBALL'];
-            if (commonWords.includes(token)) return false;
-            return true;
-          }
-
-          const inMemoryProcessedImages = new Set<string>();
-
-          async function isImageProcessed(imageUrl: string): Promise<boolean> {
-            try {
-              const key = 'seen:image:' + imageUrl;
-              const exists = await redis.get(key);
-              if (exists) return true;
-              if (inMemoryProcessedImages.has(imageUrl)) return true;
-              await redis.set(key, '1', 'EX', 7 * 86400, 'NX');
-              inMemoryProcessedImages.add(imageUrl);
-              return false;
-            } catch (e) {
-              if (inMemoryProcessedImages.has(imageUrl)) return true;
-              inMemoryProcessedImages.add(imageUrl);
-              return false;
-            }
-          }
-
-          async function callOcrModel(imageUrl: string): Promise<{ modelUsed: string; result: string }> {
-            try {
-              const imgRes = await fetch(imageUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0' }
-              });
-              if (!imgRes.ok) return { modelUsed: 'none', result: 'NONE' };
-              const buffer = await imgRes.arrayBuffer();
-              const base64Image = Buffer.from(buffer).toString('base64');
-              const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
-
-              const promptText = "Look at this image. If it is a SportyBet betslip or SportyBet 'Bet Successful' receipt, extract ONLY the 6-character uppercase SportyBet booking code (e.g. U83D7Q, N9QVAD, QV1MZQ). If it is Bet9ja, Stake, an advertisement, or has no SportyBet booking code, reply with exact text: NONE";
-
-              // Step A: Gemini Free Tier Pivot
-              const geminiKey = process.env.GEMINI_API_KEY;
-              if (geminiKey) {
-                const geminiModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
-                for (const gModel of geminiModels) {
-                  try {
-                    const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + gModel + ':generateContent?key=' + geminiKey;
-                    const geminiRes = await fetch(geminiUrl, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        contents: [{
-                          parts: [
-                            { text: promptText },
-                            { inline_data: { mime_type: mimeType, data: base64Image } }
-                          ]
-                        }]
-                      })
-                    });
-                    if (geminiRes.ok) {
-                      const geminiData = await geminiRes.json() as any;
-                      const text = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-                      const trimmed = text.trim();
-                      if (trimmed && trimmed.toUpperCase() !== 'NONE') {
-                        return { modelUsed: 'gemini/' + gModel, result: trimmed };
-                      }
-                    }
-                  } catch (e) {}
-                }
-              }
-
-              // Step B: OpenRouter Free Vision Pivot
-              const openrouterKey = process.env.OPENROUTER_API_KEY;
-              if (openrouterKey) {
-                const openRouterModels = ['openrouter/free', 'google/gemma-4-26b-a4b-it:free', 'nvidia/nemotron-3.5-super-vl:free'];
-                for (const orModel of openRouterModels) {
-                  try {
-                    const orUrl = 'https://openrouter.ai/api/v1/chat/completions';
-                    const orRes = await fetch(orUrl, {
-                      method: 'POST',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': 'Bearer ' + openrouterKey
-                      },
-                      body: JSON.stringify({
-                        model: orModel,
-                        messages: [{
-                          role: 'user',
-                          content: [
-                            { type: 'text', text: promptText },
-                            { type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64Image } }
-                          ]
-                        }]
-                      })
-                    });
-                    if (orRes.ok) {
-                      const orData = await orRes.json() as any;
-                      const text = orData?.choices?.[0]?.message?.content || '';
-                      const trimmed = text.trim();
-                      if (trimmed && trimmed.toUpperCase() !== 'NONE') {
-                        return { modelUsed: 'openrouter/' + orModel, result: trimmed };
-                      }
-                    }
-                  } catch (e) {}
-                }
-              }
-
-              return { modelUsed: 'none', result: 'NONE' };
-            } catch (err: any) {
-              return { modelUsed: 'none', result: 'NONE' };
-            }
-          }
-
-          let codesCount = 0;
+          const textCodes: string[] = [];
           const foundCodes = new Set<string>();
 
           const lines = content.split('\n');
@@ -467,15 +465,17 @@ export async function pollXHandles() {
               for (const m of matches) {
                 const code = m.toUpperCase();
                 if (isValidSportyCode(code)) {
+                  textCodes.push(code);
                   foundCodes.add(code);
                 }
               }
             }
           }
 
-          // Extract and OCR pbs.twimg.com/media/ images
           const imageRegex = /https:\/\/pbs\.twimg\.com\/media\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&.-]+)?/g;
           const imageUrls = Array.from(new Set((content.match(imageRegex) || []) as string[]));
+
+          console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}, codes=${textCodes.length}, images=${imageUrls.length}`);
 
           for (const imgUrl of imageUrls) {
             const alreadySeen = await isImageProcessed(imgUrl);
@@ -490,7 +490,6 @@ export async function pollXHandles() {
             }
           }
 
-          codesCount = foundCodes.size;
           const handleUsers = eligibleSubs.filter(s => s.xHandle === handle).map(s => s.user);
 
           for (const code of foundCodes) {
@@ -508,8 +507,6 @@ export async function pollXHandles() {
               }
             }
           }
-
-          console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}, codes=${codesCount}`);
         } catch (err: any) {
           if (err.name === 'AbortError') {
             console.error(`[X-Poller] Timeout fetching @${handle} (exceeded 10s)`);
