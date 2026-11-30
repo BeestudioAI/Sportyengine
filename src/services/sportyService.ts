@@ -450,42 +450,76 @@ export class SportyBetAPI {
         let odds = Number(rawOdds);
         if (isNaN(odds)) odds = 1.0;
 
-        const outcomes = payload.outcomes || payload.bets || payload.list || ticket.selections || ticket.outcomes || [];
-        if (Array.isArray(outcomes)) {
-          for (const s of outcomes) {
-            const evId = String(s.eventId || s.matchId || '');
-            const marketId = String(s.marketId || s.market?.id || '');
-            const outcomeId = String(s.outcomeId || s.outcomeInfo?.id || s.id || '');
-            if (evId && marketId && outcomeId) {
-              try {
-                const liveOdds = await this.fetchLiveSelectionOdds(evId, marketId, s.specifier || s.specifiers || '', outcomeId);
-                if (liveOdds && liveOdds > 1.0) {
-                  s.odds = liveOdds;
+        const liveOutcomes = payload.outcomes || payload.marketOutcomes || [];
+        const selections = ticket.selections || ticket.outcomes || payload.outcomes || [];
+
+        if (Array.isArray(selections)) {
+          for (const sel of selections) {
+            const selEvId = String(sel.eventId || sel.matchId || '');
+            const selMarketId = String(sel.marketId || sel.market?.id || '');
+            const selOutcomeId = String(sel.outcomeId || sel.outcomeInfo?.id || sel.id || '');
+
+            let foundOdds = 0;
+            if (Array.isArray(liveOutcomes)) {
+              for (const ev of liveOutcomes) {
+                const evId = String(ev.eventId || ev.matchId || ev.id || '');
+                if (evId === selEvId || !selEvId) {
+                  const markets = ev.markets || ev.marketList || [];
+                  for (const m of markets) {
+                    const mId = String(m.marketId || m.id || '');
+                    if (mId === selMarketId || !selMarketId) {
+                      const mOutcomes = m.outcomes || m.outcomeList || [];
+                      for (const o of mOutcomes) {
+                        const oId = String(o.outcomeId || o.id || '');
+                        if (oId === selOutcomeId || oId === sel.id || !selOutcomeId) {
+                          const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
+                          if (oOdds > 1.0) {
+                            foundOdds = oOdds;
+                            break;
+                          }
+                        }
+                      }
+                    }
+                    if (foundOdds > 1.0) break;
+                  }
                 }
+                if (foundOdds > 1.0) break;
+              }
+            }
+
+            if (foundOdds <= 1.0 && selEvId && selMarketId && selOutcomeId) {
+              try {
+                const liveFetch = await this.fetchLiveSelectionOdds(selEvId, selMarketId, sel.specifier || sel.specifiers || '', selOutcomeId);
+                if (liveFetch && liveFetch > 1.0) foundOdds = liveFetch;
               } catch (e) {}
+            }
+
+            if (foundOdds > 1.0) {
+              sel.odds = foundOdds;
+            } else {
+              sel.odds = Number(sel.odds ?? sel.displayOdds ?? sel.price ?? sel.decimalOdds ?? 1.0);
             }
           }
         }
+
         let computedOdds = 1.0;
-        if (Array.isArray(outcomes)) {
-          for (const s of outcomes) {
-            const sOdds = Number(s.odds || s.displayOdds || s.price || s.decimalOdds || s.rate || 1.0);
+        const allItems = selections.length > 0 ? selections : (payload.outcomes || []);
+        if (Array.isArray(allItems)) {
+          for (const s of allItems) {
+            const sOdds = Number(s.odds || s.displayOdds || s.price || s.decimalOdds || 1.0);
             if (sOdds > 1.0) {
               computedOdds *= sOdds;
             }
           }
         }
-        if (computedOdds > 1.0) {
-          if (odds <= 1.0 || computedOdds > odds) {
-            odds = computedOdds;
-          }
-        }
+        let finalOdds = computedOdds > 1.0 ? computedOdds : Number(rawOdds);
+        if (isNaN(finalOdds) || finalOdds <= 1.0) finalOdds = computedOdds > 1.0 ? computedOdds : 1.0;
 
-        if (odds <= 1.0) {
+        if (finalOdds <= 1.0) {
           for (const key of Object.keys(payload)) {
             const val = Number(payload[key]);
             if (!isNaN(val) && val > 1.0 && (key.toLowerCase().includes('odd') || key.toLowerCase().includes('rate') || key.toLowerCase().includes('sum'))) {
-              odds = val;
+              finalOdds = val;
               break;
             }
           }
@@ -493,8 +527,8 @@ export class SportyBetAPI {
 
         return {
           success: true,
-          outcomes,
-          totalOdds: odds,
+          outcomes: selections,
+          totalOdds: finalOdds,
           raw: data
         };
       }
@@ -831,11 +865,36 @@ export class SportyBetAPI {
 
       let updatedAny = false;
       for (const fc of fcOutcomes) {
-        if (fc.odds) {
+        const fcEvId = String(fc.eventId || fc.matchId || '');
+        const fcMarkets = fc.markets || fc.marketList || [];
+        for (const m of fcMarkets) {
+          const mOutcomes = m.outcomes || m.outcomeList || [];
+          for (const o of mOutcomes) {
+            const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
+            const oId = String(o.outcomeId || o.id || '');
+            if (oOdds > 1.0) {
+              for (const sel of body.ticket.selections) {
+                const selEvId = String(sel.eventId || sel.matchId || '');
+                const selOutcomeId = String(sel.outcomeId || sel.id || '');
+                if (fcEvId && selEvId === fcEvId && oId && (sel.id === oId || sel.id.includes(oId) || selOutcomeId === oId)) {
+                  sel.odds = String(oOdds);
+                  if (o.probability !== undefined) {
+                    sel.probability = o.probability;
+                  }
+                  updatedAny = true;
+                }
+              }
+            }
+          }
+        }
+        // Fallback to top-level fc.odds if markets array wasn't nested
+        if (!updatedAny && fc.odds) {
           const fcEvId = String(fc.eventId || fc.matchId || '');
           const fcOutcomeId = String(fc.outcomeId || fc.id || '');
           for (const sel of body.ticket.selections) {
-            if (fcEvId && sel.eventId === fcEvId && fcOutcomeId && (sel.id === fcOutcomeId || sel.id.includes(fcOutcomeId))) {
+            const selEvId = String(sel.eventId || sel.matchId || '');
+            const selOutcomeId = String(sel.outcomeId || sel.id || '');
+            if (fcEvId && selEvId === fcEvId && fcOutcomeId && (sel.id === fcOutcomeId || sel.id.includes(fcOutcomeId) || selOutcomeId === fcOutcomeId)) {
               sel.odds = String(fc.odds);
               updatedAny = true;
             }
