@@ -337,33 +337,154 @@ export async function pollXHandles() {
 
           const data = await res.json() as any;
           const content = data?.data?.content || '';
-          
+
+          function isExcludedPost(text: string): boolean {
+            const lower = text.toLowerCase();
+            return lower.includes('bet9ja') || lower.includes('#bet9jacode') || lower.includes('stake.com');
+          }
+
+          function isValidSportyCode(token: string): boolean {
+            if (!/^[A-Z0-9]{6}$/.test(token)) return false;
+            const hasLetter = /[A-Z]/.test(token);
+            const hasDigit = /[0-9]/.test(token);
+            if (!hasLetter || !hasDigit) return false;
+            const commonWords = ['SUNDAY', 'MONDAY', 'BETWAY', 'BET9JA', 'PREMIER', 'TELEGRAM', 'WINNER', 'FOOTBALL'];
+            if (commonWords.includes(token)) return false;
+            return true;
+          }
+
+          async function isImageProcessed(imageUrl: string): Promise<boolean> {
+            try {
+              const key = 'seen:image:' + imageUrl;
+              const exists = await redis.get(key);
+              if (exists) return true;
+              await redis.set(key, '1', 'EX', 7 * 86400, 'NX');
+              return false;
+            } catch (e) {
+              return false;
+            }
+          }
+
+          async function callOcrModel(imageUrl: string): Promise<string> {
+            try {
+              const imgRes = await fetch(imageUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0' }
+              });
+              if (!imgRes.ok) return 'NONE';
+              const buffer = await imgRes.arrayBuffer();
+              const base64Image = Buffer.from(buffer).toString('base64');
+              const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
+
+              const promptText = "Look at this image. If it is a SportyBet betslip or SportyBet 'Bet Successful' receipt, extract ONLY the 6-character uppercase SportyBet booking code (e.g. U83D7Q, N9QVAD, QV1MZQ). If it is Bet9ja, Stake, an advertisement, or has no SportyBet booking code, reply with exact text: NONE";
+
+              const geminiKey = process.env.GEMINI_API_KEY;
+              if (geminiKey) {
+                const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + geminiKey;
+                const geminiRes = await fetch(geminiUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    contents: [{
+                      parts: [
+                        { text: promptText },
+                        { inline_data: { mime_type: mimeType, data: base64Image } }
+                      ]
+                    }]
+                  })
+                });
+                if (geminiRes.ok) {
+                  const geminiData = await geminiRes.json() as any;
+                  const text = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                  return text.trim();
+                }
+              }
+
+              const openrouterKey = process.env.OPENROUTER_API_KEY;
+              if (openrouterKey) {
+                const orUrl = 'https://openrouter.ai/api/v1/chat/completions';
+                const orRes = await fetch(orUrl, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + openrouterKey
+                  },
+                  body: JSON.stringify({
+                    model: 'google/gemini-2.5-flash',
+                    messages: [{
+                      role: 'user',
+                      content: [
+                        { type: 'text', text: promptText },
+                        { type: 'image_url', image_url: { url: 'data:' + mimeType + ';base64,' + base64Image } }
+                      ]
+                    }]
+                  })
+                });
+                if (orRes.ok) {
+                  const orData = await orRes.json() as any;
+                  const text = orData?.choices?.[0]?.message?.content || '';
+                  return text.trim();
+                }
+              }
+
+              return 'NONE';
+            } catch (err: any) {
+              return 'NONE';
+            }
+          }
+
           let codesCount = 0;
+          const foundCodes = new Set<string>();
+
           const lines = content.split('\n');
           for (const line of lines) {
-            if (line.trim().length > 10) {
-              const codes = twitterScraper.extractBookingCodes(line.trim());
-              codesCount += codes.length;
-              for (const code of codes) {
-                // Find all eligible users following this handle
-                const handleUsers = eligibleSubs.filter(s => s.xHandle === handle).map(s => s.user);
-
-                for (const u of handleUsers) {
-                  const globalDedupKey = `seen:code:${code}`;
-                  const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
-
-                  if (isNewGlobal) {
-                    await betQueue.add('place-bet', {
-                      bookingCode: code,
-                      xHandle: handle,
-                      userId: u.id
-                    });
-                    console.log(`[Poller] Found new booking code ${code} from @${handle}. Enqueued for user ${u.telegramId}.`);
-                  }
+            const trimmed = line.trim();
+            if (trimmed.length > 10 && !isExcludedPost(trimmed)) {
+              const matches = trimmed.match(/\b[A-Z0-9]{6}\b/g) || [];
+              for (const m of matches) {
+                const code = m.toUpperCase();
+                if (isValidSportyCode(code)) {
+                  foundCodes.add(code);
                 }
               }
             }
           }
+
+          // Extract and OCR pbs.twimg.com/media/ images
+          const imageRegex = /https:\/\/pbs\.twimg\.com\/media\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&.-]+)?/g;
+          const imageUrls = Array.from(new Set((content.match(imageRegex) || []) as string[]));
+
+          for (const imgUrl of imageUrls) {
+            const alreadySeen = await isImageProcessed(imgUrl);
+            if (alreadySeen) continue;
+
+            const ocrResult = await callOcrModel(imgUrl);
+            const cleanedOcr = ocrResult.replace(/[^A-Z0-9]/g, '').trim().toUpperCase();
+            console.log(`[X-Poller] OCR image ${imgUrl} -> result=${cleanedOcr}`);
+
+            if (isValidSportyCode(cleanedOcr)) {
+              foundCodes.add(cleanedOcr);
+            }
+          }
+
+          codesCount = foundCodes.size;
+          const handleUsers = eligibleSubs.filter(s => s.xHandle === handle).map(s => s.user);
+
+          for (const code of foundCodes) {
+            for (const u of handleUsers) {
+              const globalDedupKey = `seen:code:${code}`;
+              const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
+
+              if (isNewGlobal) {
+                await betQueue.add('place-bet', {
+                  bookingCode: code,
+                  xHandle: handle,
+                  userId: u.id
+                });
+                console.log(`[Poller] Found new booking code ${code} from @${handle}. Enqueued for user ${u.telegramId}.`);
+              }
+            }
+          }
+
           console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}, codes=${codesCount}`);
         } catch (err: any) {
           if (err.name === 'AbortError') {
