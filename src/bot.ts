@@ -76,7 +76,7 @@ export function setupBot(): Telegraf {
       [Markup.button.callback('🎯 Set Stake', 'cb:stake'), Markup.button.callback(user.flexMode ? '🎛️ Flex: ON' : '🎛️ Flex: OFF', 'cb:toggleflex')],
       [Markup.button.callback('📡 Handles', 'cb:handles'), Markup.button.callback('➕ Follow Handle', 'cb:follow')],
       [Markup.button.callback('📱 Link Phone', 'cb:wallet'), Markup.button.callback('🔑 Update Session', 'cb:session')],
-      [Markup.button.callback('🔐 Link Credentials (Auto-Login)', 'cb:linkcreds')],
+      [Markup.button.callback('🔐 Link Credentials (Auto-Login)', 'link_credentials')],
       [Markup.button.callback('🧪 Test Code', 'cb:testbet'), Markup.button.callback('❓ Help & Guide', 'cb:help')],
       [Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
     ];
@@ -198,6 +198,66 @@ export function setupBot(): Telegraf {
       });
 
       await ctx.reply(`✅ SportyBet phone number *${phone}* linked successfully!`, Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]));
+      return renderDashboard(ctx, telegramId, false);
+    }
+
+    if (state === 'AWAITING_AUTO_LOGIN') {
+      await redis.del(stateKey);
+      try { await ctx.deleteMessage(); } catch (e) {}
+
+      let phone = '';
+      let rawPassword = '';
+      const trimmedText = text.trim();
+
+      if (trimmedText.includes(':')) {
+        const parts = trimmedText.split(':');
+        phone = parts[0].trim();
+        rawPassword = parts.slice(1).join(':').trim();
+      } else {
+        phone = user.sportyPhone || '';
+        rawPassword = trimmedText;
+      }
+
+      if (!phone || !rawPassword) {
+        return ctx.reply(
+          '❌ Invalid format. Please send your phone and password separated by a colon (e.g. `09138972820:YourPassword`).',
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      }
+
+      const encPassword = encryptPassword(rawPassword);
+
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          sportyPhone: phone,
+          sportyPasswordEnc: encPassword,
+          sessionUpdatedAt: new Date()
+        }
+      });
+
+      await prisma.wallet.upsert({
+        where: { id: `${user.id}-primary` },
+        update: {
+          phone,
+          sportyPhone: phone,
+          sportyPasswordEnc: encPassword,
+          sessionUpdatedAt: new Date(),
+          isActive: true
+        },
+        create: {
+          id: `${user.id}-primary`,
+          userId: user.id,
+          phone,
+          sportyPhone: phone,
+          sportyPasswordEnc: encPassword,
+          sessionUpdatedAt: new Date(),
+          provider: 'SportyBetNG',
+          isActive: true
+        }
+      });
+
+      await ctx.reply('✅ Auto-login credentials saved securely for \`' + phone + '\`!', Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]));
       return renderDashboard(ctx, telegramId, false);
     }
 
@@ -447,6 +507,34 @@ export function setupBot(): Telegraf {
 
     await redis.del(stateKey);
     return next();
+  });
+
+  // Link credentials action (auto-login flow)
+  bot.action('link_credentials', async (ctx) => {
+    try {
+      await ctx.answerCbQuery();
+    } catch (e) {}
+
+    const telegramId = ctx.from.id.toString();
+    const user = await prisma.user.findUnique({ where: { telegramId } });
+    if (!user) {
+      return ctx.editMessageText('❌ Please start the bot first with /start').catch(() => {});
+    }
+
+    await redis.set(`ui_state:${telegramId}`, 'AWAITING_AUTO_LOGIN', 'EX', 300);
+
+    const sportyPhone = user.sportyPhone || '';
+    if (sportyPhone) {
+      return ctx.editMessageText(
+        `🔐 *Link Auto-Login Credentials*\n\nYour linked phone is \`${sportyPhone}\`.\nReply with your *SportyBet password* (or send \`phone:password\` to use a different number).\n\n_Your message will be deleted immediately for privacy._`,
+        { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cb:menu')]]) }
+      ).catch(() => {});
+    } else {
+      return ctx.editMessageText(
+        `🔐 *Link Auto-Login Credentials*\n\nReply with your SportyBet phone and password separated by a colon (e.g. \`09138972820:YourPassword\`).\n\n_Your message will be deleted immediately for privacy._`,
+        { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cb:menu')]]) }
+      ).catch(() => {});
+    }
   });
 
   // Callback query handlers
