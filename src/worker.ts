@@ -303,6 +303,8 @@ export async function pollXHandles() {
     const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
     const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle)));
 
+    console.log(`[X-Poller] Cycle tick: activeAccounts=${uniqueHandles.length}`);
+
     if (uniqueHandles.length === 0) return;
 
     // Concurrent polling via Promise.allSettled with 10s timeout per handle
@@ -322,6 +324,8 @@ export async function pollXHandles() {
           });
           clearTimeout(timeoutId);
 
+          console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}`);
+
           if (res.status === 429) {
             console.warn(`[Poller] Rate limited (429) on @${handle}. Backing off...`);
             return;
@@ -334,10 +338,12 @@ export async function pollXHandles() {
           const data = await res.json() as any;
           const content = data?.data?.content || '';
           
+          let codesCount = 0;
           const lines = content.split('\n');
           for (const line of lines) {
             if (line.trim().length > 10) {
               const codes = twitterScraper.extractBookingCodes(line.trim());
+              codesCount += codes.length;
               for (const code of codes) {
                 // Find all eligible users following this handle
                 const handleUsers = eligibleSubs.filter(s => s.xHandle === handle).map(s => s.user);
@@ -358,16 +364,17 @@ export async function pollXHandles() {
               }
             }
           }
+          console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}, codes=${codesCount}`);
         } catch (err: any) {
           if (err.name === 'AbortError') {
-            console.error(`[Poller] Timeout fetching @${handle} (exceeded 10s)`);
+            console.error(`[X-Poller] Timeout fetching @${handle} (exceeded 10s)`);
           } else {
-            console.error(`[Poller] Error polling @${handle}:`, err.message);
+            console.error(`[X-Poller] Error polling @${handle}:`, err.message);
           }
         }
       })
     );
   } catch (err: any) {
-    console.error('[Poller] Error in pollXHandles:', err.message);
+    console.error('[X-Poller] Error in pollXHandles:', err.message);
   }
 }
