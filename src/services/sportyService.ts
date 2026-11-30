@@ -451,6 +451,21 @@ export class SportyBetAPI {
         if (isNaN(odds)) odds = 1.0;
 
         const outcomes = payload.outcomes || payload.bets || payload.list || ticket.selections || ticket.outcomes || [];
+        if (Array.isArray(outcomes)) {
+          for (const s of outcomes) {
+            const evId = String(s.eventId || s.matchId || '');
+            const marketId = String(s.marketId || s.market?.id || '');
+            const outcomeId = String(s.outcomeId || s.outcomeInfo?.id || s.id || '');
+            if (evId && marketId && outcomeId) {
+              try {
+                const liveOdds = await this.fetchLiveSelectionOdds(evId, marketId, s.specifier || s.specifiers || '', outcomeId);
+                if (liveOdds && liveOdds > 1.0) {
+                  s.odds = liveOdds;
+                }
+              } catch (e) {}
+            }
+          }
+        }
         let computedOdds = 1.0;
         if (Array.isArray(outcomes)) {
           for (const s of outcomes) {
@@ -523,26 +538,10 @@ export class SportyBetAPI {
       if (unavailableEventIds.has(evId)) continue;
       if (activeTopEventIds.size > 0 && evId && !activeTopEventIds.has(evId)) continue;
 
-      let oddsVal = Number(
-        s.odds ?? s.displayOdds ?? s.price ?? s.decimalOdds ?? s.backOdds ?? s.oddsRate ?? s.oddsValue ?? s.outcomeOdds ?? s.marketOdds ?? s.rate ?? s.ticketOdds ?? s.euOdds ?? s.liveOdds ?? 1.0
-      );
+      let liveOutcomeOdds = 0;
 
-      if (oddsVal <= 1.0 && s.markets && Array.isArray(s.markets)) {
-        for (const m of s.markets) {
-          if (!s.marketId || String(m.marketId) === String(s.marketId) || String(m.id) === String(s.marketId)) {
-            const mOutcomes = m.outcomes || m.outcomeList || [];
-            for (const o of mOutcomes) {
-              if (!s.outcomeId || String(o.outcomeId) === String(s.outcomeId) || String(o.id) === String(s.outcomeId)) {
-                const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || o.rate || 1.0);
-                if (oOdds > 1.0) { oddsVal = oOdds; break; }
-              }
-            }
-          }
-          if (oddsVal > 1.0) break;
-        }
-      }
-
-      if (oddsVal <= 1.0 && topOutcomes.length > 0) {
+      // Prefer live outcome odds from top-level outcomes/markets over stale snapshot odds
+      if (topOutcomes.length > 0) {
         for (const evObj of topOutcomes) {
           const topEvId = String(evObj.eventId || evObj.matchId || evObj.id || '');
           if (topEvId === evId) {
@@ -556,16 +555,37 @@ export class SportyBetAPI {
                   const oId = String(o.outcomeId || o.id || '');
                   if (oId === String(s.outcomeId || '')) {
                     const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || o.rate || 1.0);
-                    if (oOdds > 1.0) { oddsVal = oOdds; break; }
+                    if (oOdds > 1.0) { liveOutcomeOdds = oOdds; break; }
                   }
                 }
               }
-              if (oddsVal > 1.0) break;
+              if (liveOutcomeOdds > 1.0) break;
             }
           }
-          if (oddsVal > 1.0) break;
+          if (liveOutcomeOdds > 1.0) break;
         }
       }
+
+      if (liveOutcomeOdds <= 1.0 && s.markets && Array.isArray(s.markets)) {
+        for (const m of s.markets) {
+          if (!s.marketId || String(m.marketId) === String(s.marketId) || String(m.id) === String(s.marketId)) {
+            const mOutcomes = m.outcomes || m.outcomeList || [];
+            for (const o of mOutcomes) {
+              if (!s.outcomeId || String(o.outcomeId) === String(s.outcomeId) || String(o.id) === String(s.outcomeId)) {
+                const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || o.rate || 1.0);
+                if (oOdds > 1.0) { liveOutcomeOdds = oOdds; break; }
+              }
+            }
+          }
+          if (liveOutcomeOdds > 1.0) break;
+        }
+      }
+
+      let oddsVal = liveOutcomeOdds > 1.0
+        ? liveOutcomeOdds
+        : Number(
+            s.liveOdds ?? s.odds ?? s.displayOdds ?? s.price ?? s.decimalOdds ?? s.backOdds ?? s.oddsRate ?? s.oddsValue ?? s.outcomeOdds ?? s.marketOdds ?? s.rate ?? s.ticketOdds ?? s.euOdds ?? 1.0
+          );
 
       if ((isNaN(oddsVal) || oddsVal <= 1.0) && evId && s.marketId && s.outcomeId) {
         const liveOdds = await this.fetchLiveSelectionOdds(evId, s.marketId, s.specifier || s.specifiers || '', s.outcomeId);
@@ -632,6 +652,7 @@ export class SportyBetAPI {
       bizType: 1,
       subBizType,
       orderType,
+      oddsChangeType: 1,
       ticket: {
         selections: mappedSelections,
         bets,
@@ -704,12 +725,14 @@ export class SportyBetAPI {
     }
 
     const { aesKey, transId } = cipherSession;
-    const plaintextJson = JSON.stringify(body);
-    const encryptedBody = encryptSportyPayload(plaintextJson, aesKey);
 
-    headers['transId'] = transId;
-    headers['Content-Type'] = 'application/json;charset=UTF-8';
-    headers['Traceid'] = crypto.randomBytes(12).toString('hex');
+    const executeOrderAttempt = async (): Promise<PlaceOrderResult> => {
+      const plaintextJson = JSON.stringify(body);
+      const encryptedBody = encryptSportyPayload(plaintextJson, aesKey);
+
+      headers['transId'] = transId;
+      headers['Content-Type'] = 'application/json;charset=UTF-8';
+      headers['Traceid'] = crypto.randomBytes(12).toString('hex');
 
     if (relayUrlEnv && relayUrlEnv.trim().length > 0) {
       const relayUrl = relayUrlEnv.trim().replace(/\/$/, '');
@@ -732,7 +755,13 @@ export class SportyBetAPI {
         }
         const rawText = typeof targetBody === 'string' ? targetBody : JSON.stringify(targetBody);
         const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
-        return this.parseSportyOrderResponse(targetStatus, decryptedText, `Relay[${relayUrl}]`);
+        const parsed = this.parseSportyOrderResponse(targetStatus, decryptedText, `Relay[${relayUrl}]`);
+        if (parsed.success) {
+          const totalOdds = shareRes.totalOdds || parsed.totalOdds || 1.0;
+          parsed.totalOdds = totalOdds;
+          parsed.potentialWin = Number(parsed.potentialWin || (params.stake * totalOdds));
+        }
+        return parsed;
       } catch (err: any) {
         return { success: false, error: `Nigerian Relay error: ${err.message}` };
       }
@@ -782,6 +811,45 @@ export class SportyBetAPI {
     } catch (err: any) {
       return { success: false, error: `Free proxy pool failed: ${err.message}` };
     }
+    };
+
+    let attemptRes = await executeOrderAttempt();
+    const rawData = attemptRes.raw;
+    const bizCode = rawData?.bizCode ?? rawData?.code;
+    const fcOutcomes = rawData?.fcOutcomes || rawData?.data?.fcOutcomes;
+
+    if (!attemptRes.success && (bizCode === 4510 || bizCode === '4510') && Array.isArray(fcOutcomes) && fcOutcomes.length > 0) {
+      for (const fc of fcOutcomes) {
+        if (fc.productStatus === '900' || (fc.matchStatus && fc.matchStatus !== 'Not start')) {
+          return {
+            success: false,
+            error: 'A match in the booking code has already started or closed.',
+            raw: rawData
+          };
+        }
+      }
+
+      let updatedAny = false;
+      for (const fc of fcOutcomes) {
+        if (fc.odds) {
+          const fcEvId = String(fc.eventId || fc.matchId || '');
+          const fcOutcomeId = String(fc.outcomeId || fc.id || '');
+          for (const sel of body.ticket.selections) {
+            if (fcEvId && sel.eventId === fcEvId && fcOutcomeId && (sel.id === fcOutcomeId || sel.id.includes(fcOutcomeId))) {
+              sel.odds = String(fc.odds);
+              updatedAny = true;
+            }
+          }
+        }
+      }
+
+      if (updatedAny) {
+        console.log('[SportyBetAPI] BizCode 4510 detected with updated fcOutcomes odds. Retrying /orders/order once...');
+        attemptRes = await executeOrderAttempt();
+      }
+    }
+
+    return attemptRes;
   }
 }
 
