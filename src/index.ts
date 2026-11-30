@@ -9,7 +9,13 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Initialize Telegram Bot
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('[UnhandledRejection] Unhandled Promise Rejection:', reason);
+});
+
+process.on('uncaughtException', (error) => {
+  console.error('[UncaughtException] Uncaught Exception:', error);
+});
 const bot = setupBot();
 if (CONFIG.telegramToken) {
   bot.launch().then(() => console.log('[Telegram] Bot started successfully'));
