@@ -208,10 +208,82 @@ export function setupBot(): Telegraf {
       const cookie = text.replace(/^\/session\s+/i, '').replace(/^cookie:\s*/i, '').trim();
       await prisma.wallet.updateMany({
         where: { userId: user.id },
-        data: { encryptedPin: cookie }
+        data: { encryptedPin: cookie, sessionUpdatedAt: new Date() }
       });
 
       await ctx.reply('✅ SportyBet session cookie updated securely!', Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]));
+      return renderDashboard(ctx, telegramId, false);
+    }
+
+    if (state === 'waiting_link_creds') {
+      await redis.del(stateKey);
+      try { await ctx.deleteMessage(); } catch (e) {}
+
+      const parts = text.trim().split(/\s+/);
+      if (parts.length < 2) {
+        return ctx.reply(
+          "❌ Invalid format. Please send your phone and password separated by space:\n`08012345678 MyPassword`",
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      }
+
+      const phone = parts[0].trim();
+      const rawPassword = parts.slice(1).join(' ').trim();
+      const encPassword = encryptPassword(rawPassword);
+
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          sportyPhone: phone,
+          sportyPasswordEnc: encPassword,
+          sessionUpdatedAt: new Date()
+        }
+      });
+
+      await prisma.wallet.upsert({
+        where: { id: `${user.id}-primary` },
+        update: {
+          phone,
+          sportyPhone: phone,
+          sportyPasswordEnc: encPassword,
+          sessionUpdatedAt: new Date(),
+          isActive: true
+        },
+        create: {
+          id: `${user.id}-primary`,
+          userId: user.id,
+          phone,
+          sportyPhone: phone,
+          sportyPasswordEnc: encPassword,
+          sessionUpdatedAt: new Date(),
+          provider: 'SportyBetNG',
+          isActive: true
+        }
+      });
+
+      const waitMsg = await ctx.reply("🔐 Testing auto-login with SportyBet servers...");
+      try {
+        const freshCookie = await sportyApi.autoLoginSportyBet(phone, rawPassword);
+        await prisma.wallet.updateMany({
+          where: { userId: user.id },
+          data: { encryptedPin: freshCookie, sessionUpdatedAt: new Date() }
+        });
+        await ctx.telegram.editMessageText(
+          ctx.chat.id,
+          waitMsg.message_id,
+          undefined,
+          "✅ *SportyBet Credentials Linked & Logged In!*\nYour account session will now auto-renew automatically.",
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      } catch (err: any) {
+        await ctx.telegram.editMessageText(
+          ctx.chat.id,
+          waitMsg.message_id,
+          undefined,
+          `⚠️ Credentials saved securely, but auto-login encountered an alert:\n*${err.message}*\n\nYou can also update your session cookie manually anytime.`,
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      }
       return renderDashboard(ctx, telegramId, false);
     }
 

@@ -1,6 +1,6 @@
 import { fetch as undiciFetch, ProxyAgent } from 'undici';
 import { socksDispatcher } from 'fetch-socks';
-import { CONFIG } from '../config.js';
+import { CONFIG, prisma } from '../config.js';
 import crypto from 'crypto';
 import CryptoJS from 'crypto-js';
 
@@ -641,6 +641,8 @@ export class SportyBetAPI {
     phone: string;
     sessionToken?: string;
     preferFlex?: boolean;
+    userId?: string;
+    _retriedLogin?: boolean;
   }): Promise<PlaceOrderResult> {
     const shareRes = await this.resolveShareCode(params.bookingCode);
     if (!shareRes.success || !shareRes.raw || !shareRes.raw.data || !shareRes.raw.data.ticket) {
@@ -1121,6 +1123,34 @@ export class SportyBetAPI {
       }
 
       break;
+    }
+
+    if (!finalRes.success && !params._retriedLogin && finalRes.error && (finalRes.error.includes('401') || finalRes.error.includes('session expired'))) {
+      try {
+        let dbUser = params.userId ? await prisma.user.findUnique({ where: { id: params.userId } }) : null;
+        if (!dbUser && params.phone) {
+          dbUser = await prisma.user.findFirst({ where: { sportyPhone: params.phone } });
+        }
+        if (dbUser && dbUser.sportyPhone && dbUser.sportyPasswordEnc) {
+          const plainPass = decryptPassword(dbUser.sportyPasswordEnc);
+          console.log(`[SportyBetAPI] HTTP 401 detected for user ${dbUser.telegramId}. Attempting automatic re-login...`);
+          const freshCookie = await this.autoLoginSportyBet(dbUser.sportyPhone, plainPass);
+          if (freshCookie) {
+            await prisma.wallet.updateMany({
+              where: { userId: dbUser.id },
+              data: { encryptedPin: freshCookie, sessionUpdatedAt: new Date() }
+            });
+            console.log(`[SportyBetAPI] Re-login successful. Retrying placeOrder...`);
+            return this.placeOrder({
+              ...params,
+              sessionToken: freshCookie,
+              _retriedLogin: true
+            });
+          }
+        }
+      } catch (loginRetryErr: any) {
+        console.error(`[SportyBetAPI] Auto-login retry failed:`, loginRetryErr.message);
+      }
     }
 
     return finalRes;
