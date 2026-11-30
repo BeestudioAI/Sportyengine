@@ -830,7 +830,14 @@ export class SportyBetAPI {
         const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
         const parsed = this.parseSportyOrderResponse(targetStatus, decryptedText, `Relay[${relayUrl}]`);
         if (parsed.success) {
-          const totalOdds = shareRes.totalOdds || parsed.totalOdds || 1.0;
+          let currentTotalOdds = 1.0;
+          if (Array.isArray(body?.ticket?.selections)) {
+            for (const s of body.ticket.selections) {
+              const so = Number(s.odds || 1.0);
+              if (so > 1.0) currentTotalOdds *= so;
+            }
+          }
+          const totalOdds = currentTotalOdds > 1.0 ? currentTotalOdds : (shareRes.totalOdds || parsed.totalOdds || 1.0);
           parsed.totalOdds = totalOdds;
           parsed.potentialWin = Number(parsed.potentialWin || (params.stake * totalOdds));
         }
