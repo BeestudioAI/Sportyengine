@@ -1,7 +1,11 @@
-import fetch from 'node-fetch';
+import { fetch as undiciFetch, ProxyAgent } from 'undici';
+import { socksDispatcher } from 'fetch-socks';
 import { CONFIG } from '../config.js';
+import crypto from 'crypto';
+import CryptoJS from 'crypto-js';
 
 interface SportyShareResult {
+  secret?: string;
   success: boolean;
   outcomes?: any[];
   totalOdds?: number;
@@ -17,14 +21,410 @@ interface PlaceOrderResult {
   raw?: any;
 }
 
+const SPORTY_RSA_MOD_HEX =
+  "c207d6f2db3fa03c7545b7e73d97550f30ef5c3019c4ba5f303fe7b1d2059c22eebde8a8cbd87310e91f84f7ecf697d365dfdb7ad5522b6fb185ea33281cf456ed845320a2e59cbaf507b1741554a478f7c21e06996018a20f00b0baffc65aeeb3b36193f6992b0f240ce84bce3bc07a4187d5ba5c5543884a6b624aab0507cf";
+const SPORTY_RSA_PUBLIC_KEY = crypto.createPublicKey({
+  key: {
+    kty: "RSA",
+    n: Buffer.from(SPORTY_RSA_MOD_HEX, "hex").toString("base64url"),
+    e: Buffer.from("010001", "hex").toString("base64url"),
+  },
+  format: "jwk",
+});
+
+const cipherSessionCache = new Map<string, { aesKey: any; transId: string; expiresAt: number }>();
+
+async function getSportyCipherSession(
+  cookie: string,
+  userAgent: string,
+  sendViaRelay: (url: string, headers: Record<string, string>, body: string) => Promise<{ status: number; body: string }>
+): Promise<{ aesKey: any; transId: string }> {
+  const cacheKey = crypto.createHash("sha256").update(cookie).digest("hex");
+  const cached = cipherSessionCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { aesKey: cached.aesKey, transId: cached.transId };
+  }
+
+  const aesKey = CryptoJS.lib.WordArray.random(16);
+  const rsaInput = Buffer.from(`password=${encodeURIComponent(aesKey.toString(CryptoJS.enc.Base64))}`, "utf8");
+  const encryptedKey = crypto
+    .publicEncrypt({ key: SPORTY_RSA_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_PADDING }, rsaInput)
+    .toString("base64");
+
+  const cipherUrl = "https://www.sportybet.com/api/ng/base/cipher";
+  const cipherHeaders: Record<string, string> = {
+    "Content-Type": "text/plain",
+    Accept: "*/*",
+    Operid: "2",
+    Clientid: "wap",
+    Platform: "wap",
+    Origin: "https://www.sportybet.com",
+    Referer: "https://www.sportybet.com/ng/m/",
+    "User-Agent": userAgent,
+    Cookie: cookie,
+  };
+
+  const res = await sendViaRelay(cipherUrl, cipherHeaders, encryptedKey);
+  console.log(`[SportyBetAPI] /base/cipher response status=${res.status} raw=${res.body.slice(0, 200)}`);
+  const parsed = JSON.parse(res.body);
+  if (parsed?.bizCode === 19414) {
+    cipherSessionCache.delete(cacheKey);
+  }
+  if (parsed?.bizCode !== 10000 || !parsed?.data?.transId) {
+    throw new Error(`SportyBet /base/cipher handshake failed: ${res.body}`);
+  }
+
+  const session = {
+    aesKey,
+    transId: String(parsed.data.transId),
+    expiresAt: Date.now() + 50 * 60 * 1000,
+  };
+  cipherSessionCache.set(cacheKey, session);
+  return { aesKey: session.aesKey, transId: session.transId };
+}
+
+function encryptSportyPayload(plaintextJson: string, aesKey: any): string {
+  const iv = CryptoJS.lib.WordArray.random(16);
+  const encrypted = CryptoJS.AES.encrypt(plaintextJson, aesKey, {
+    iv: iv,
+    mode: CryptoJS.mode.CBC,
+    padding: CryptoJS.pad.Pkcs7
+  });
+  return iv.clone().concat(encrypted.ciphertext).toString(CryptoJS.enc.Base64);
+}
+
+function decryptSportyResponse(rawBody: string, aesKey: any): string {
+  const trimmed = rawBody.trim().replace(/^"|"$/g, "");
+  if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return trimmed;
+  }
+  try {
+    const rawWords = CryptoJS.enc.Base64.parse(trimmed);
+    const iv = CryptoJS.lib.WordArray.create(rawWords.words.slice(0, 4), 16);
+    const ciphertext = CryptoJS.lib.WordArray.create(
+      rawWords.words.slice(4),
+      rawWords.sigBytes - 16
+    );
+    const cipherParams = CryptoJS.lib.CipherParams.create({ ciphertext });
+    const decrypted = CryptoJS.AES.decrypt(cipherParams, aesKey, {
+      iv,
+      mode: CryptoJS.mode.CBC,
+      padding: CryptoJS.pad.Pkcs7,
+    });
+    return decrypted.toString(CryptoJS.enc.Utf8);
+  } catch (err: any) {
+    console.error(`[SportyBetAPI] decryptSportyResponse failed, returning raw:`, err.message);
+    return trimmed;
+  }
+}
+
 export class SportyBetAPI {
   private baseUrl = 'https://www.sportybet.com/api/ng';
+  private proxyDispatchers: any[] = [];
+  private proxyUrlStrs: string[] = [];
 
-  // Verified GET /api/ng/orders/share/{shareCode} mapping
+  private cachedProxies: string[] = [];
+  private cacheTimestamp: number = 0;
+  private cacheDurationMs = 5 * 60 * 1000;
+
+  private activeWorkingProxy: { uri: string; dispatcher: any; timestamp: number } | null = null;
+  private activeProxyTtlMs = 5 * 60 * 1000;
+
+  constructor() {
+    cipherSessionCache.clear();
+    const rawProxyEnv = process.env.SPORTY_PROXY_URL;
+    if (rawProxyEnv && rawProxyEnv.trim().length > 0) {
+      this.proxyUrlStrs = rawProxyEnv.split(',').map((s: string) => s.trim()).filter(Boolean);
+      for (const pUrl of this.proxyUrlStrs) {
+        const dispatcher = this.createDispatcher(pUrl);
+        if (dispatcher) {
+          this.proxyDispatchers.push(dispatcher);
+        }
+      }
+      console.log(`[SportyBetAPI] Proxy routing enabled with ${this.proxyDispatchers.length} configured proxy endpoint(s).`);
+    } else {
+      console.log(`[SportyBetAPI] Proxy routing: No SPORTY_PROXY_URL configured. Will use free Nigeria proxy pool.`);
+    }
+  }
+
+  private parseProxyUrl(urlStr: string): { type: 4 | 5; host: string; port: number; userId?: string; password?: string } {
+    try {
+      const parsed = new URL(urlStr);
+      const protocol = parsed.protocol.toLowerCase();
+      let type: 4 | 5 = 5;
+      if (protocol.includes('socks4')) {
+        type = 4;
+      }
+
+      const host = parsed.hostname;
+      const port = parsed.port ? parseInt(parsed.port, 10) : (type === 4 ? 1080 : 1080);
+      const userId = parsed.username ? decodeURIComponent(parsed.username) : undefined;
+      const password = parsed.password ? decodeURIComponent(parsed.password) : undefined;
+
+      return { type, host, port, userId, password };
+    } catch (err) {
+      return { type: 5, host: '127.0.0.1', port: 1080 };
+    }
+  }
+
+  private createDispatcher(urlStr: string): any | null {
+    try {
+      const lower = urlStr.toLowerCase();
+      if (lower.startsWith('socks4://') || lower.startsWith('socks5://') || lower.startsWith('socks://')) {
+        const details = this.parseProxyUrl(urlStr);
+        return socksDispatcher({
+          type: details.type,
+          host: details.host,
+          port: details.port,
+          userId: details.userId,
+          password: details.password,
+          timeout: 30000
+        } as any);
+      } else if (lower.startsWith('http://') || lower.startsWith('https://')) {
+        return new ProxyAgent({
+          uri: urlStr,
+          connectTimeout: 30000,
+          headersTimeout: 30000,
+          bodyTimeout: 30000
+        });
+      } else {
+        if (lower.includes('socks')) {
+          const details = this.parseProxyUrl(urlStr);
+          return socksDispatcher({
+            type: details.type,
+            host: details.host,
+            port: details.port,
+            userId: details.userId,
+            password: details.password,
+            timeout: 30000
+          } as any);
+        }
+        return new ProxyAgent({
+          uri: urlStr,
+          connectTimeout: 30000,
+          headersTimeout: 30000,
+          bodyTimeout: 30000
+        });
+      }
+    } catch (err: any) {
+      console.error(`[SportyBetAPI] Failed to initialize Proxy Dispatcher for ${urlStr}:`, err.message);
+      return null;
+    }
+  }
+
+  private async fetchNigeriaProxies(): Promise<string[]> {
+    const now = Date.now();
+    if (this.cachedProxies.length > 0 && (now - this.cacheTimestamp) < this.cacheDurationMs) {
+      return this.cachedProxies;
+    }
+
+    const collected: string[] = [];
+    try {
+      const res = await undiciFetch('https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&country=ng', {
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      if (res.ok) {
+        const text = await res.text();
+        const proxies = text.split('\n').map((l: string) => l.trim().replace(/\r$/, '')).filter(Boolean);
+        collected.push(...proxies);
+      }
+    } catch (err: any) {}
+
+    try {
+      const geoRes = await undiciFetch('https://proxylist.geonode.com/api/proxy-list?country=NG&limit=30&page=1&sort_by=lastChecked&sort_type=desc', {
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      if (geoRes.ok) {
+        const geoData = await geoRes.json() as any;
+        if (geoData && Array.isArray(geoData.data)) {
+          for (const p of geoData.data) {
+            if (p.ip && p.port && p.protocols && Array.isArray(p.protocols)) {
+              const proto = p.protocols[0] || 'http';
+              collected.push(`${proto}://${p.ip}:${p.port}`);
+            }
+          }
+        }
+      }
+    } catch (err: any) {}
+
+    const uniqueProxies = Array.from(new Set(collected)).filter(Boolean);
+    if (uniqueProxies.length > 0) {
+      this.cachedProxies = uniqueProxies;
+      this.cacheTimestamp = now;
+    }
+    return this.cachedProxies;
+  }
+
+  private async findFastestLiveProxy(candidates: string[]): Promise<{ uri: string; dispatcher: any } | null> {
+    const now = Date.now();
+    if (this.activeWorkingProxy && (now - this.activeWorkingProxy.timestamp) < this.activeProxyTtlMs) {
+      return { uri: this.activeWorkingProxy.uri, dispatcher: this.activeWorkingProxy.dispatcher };
+    }
+
+    const uniqueUris = Array.from(new Set(candidates)).slice(0, 15);
+    if (uniqueUris.length === 0) return null;
+
+    const testPromises = uniqueUris.map((uri: string) => {
+      const formattedUri = uri.includes('://') ? uri : `http://${uri}`;
+      const dispatcher = this.createDispatcher(formattedUri);
+      if (!dispatcher) return Promise.reject(new Error('Invalid dispatcher'));
+
+      return new Promise<{ uri: string; dispatcher: any }>((resolve, reject) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Timeout'));
+        }, 8000);
+
+        undiciFetch('https://www.sportybet.com/api/ng/orders/share/HB9F4P', {
+          dispatcher,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'application/json, text/plain, */*'
+          },
+          signal: controller.signal
+        }).then((res: any) => {
+          clearTimeout(timer);
+          if (res.ok) resolve({ uri: formattedUri, dispatcher });
+          else reject(new Error(`HTTP ${res.status}`));
+        }).catch((err: any) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+    });
+
+    try {
+      const winner = await Promise.any(testPromises);
+      this.activeWorkingProxy = { uri: winner.uri, dispatcher: winner.dispatcher, timestamp: Date.now() };
+      return winner;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  private async request(url: string, options: any = {}, customDispatcher?: any, timeoutMs = 15000): Promise<any> {
+    const fetchOptions: any = { ...options };
+    if (customDispatcher !== undefined) {
+      fetchOptions.dispatcher = customDispatcher;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    fetchOptions.signal = controller.signal;
+
+    try {
+      const res = await undiciFetch(url, fetchOptions);
+      clearTimeout(timeoutId);
+      return res;
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+        const timeoutErr: any = new Error(`Request timed out after ${timeoutMs}ms`);
+        timeoutErr.code = 'UND_ERR_CONNECT_TIMEOUT';
+        throw timeoutErr;
+      }
+      throw err;
+    }
+  }
+
+  private async fetchLiveSelectionOdds(eventId: string, marketId: string, specifier: string, outcomeId: string): Promise<number | null> {
+    const liveUrl = `${this.baseUrl}/facts/event?eventId=${encodeURIComponent(eventId)}`;
+    const relayUrlEnv = process.env.SPORTY_RELAY_URL;
+    let targetFetchUrl = liveUrl;
+    let fetchHeaders: Record<string, string> = {
+      'Accept': 'application/json, text/plain, */*',
+      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+      'operid': CONFIG.sportyOperId || '2',
+      'clientid': CONFIG.sportyClientId || 'wap',
+      'platform': 'wap',
+      'origin': 'https://www.sportybet.com',
+      'referer': 'https://www.sportybet.com/ng/m/'
+    };
+    let dispatcherToUse = this.proxyDispatchers.length > 0 ? this.proxyDispatchers[0] : undefined;
+
+    if (relayUrlEnv && relayUrlEnv.trim().length > 0) {
+      const relayUrl = relayUrlEnv.trim().replace(/\/$/, '');
+      const relaySecret = process.env.SPORTY_RELAY_SECRET || 'sporty-ng-relay';
+      targetFetchUrl = `${relayUrl}/relay`;
+      fetchHeaders = { 'Content-Type': 'application/json', 'x-relay-secret': relaySecret };
+      dispatcherToUse = undefined;
+    }
+
+    try {
+      const requestPayload = relayUrlEnv && relayUrlEnv.trim().length > 0 ? {
+        url: liveUrl,
+        method: 'GET',
+        headers: fetchHeaders
+      } : {};
+
+      const res = await this.request(targetFetchUrl, {
+        method: relayUrlEnv && relayUrlEnv.trim().length > 0 ? 'POST' : 'GET',
+        headers: fetchHeaders,
+        body: relayUrlEnv && relayUrlEnv.trim().length > 0 ? JSON.stringify(requestPayload) : undefined
+      }, dispatcherToUse, 20000);
+
+      const text = await res.text();
+      let data = JSON.parse(text);
+      if (relayUrlEnv && relayUrlEnv.trim().length > 0 && data?.body) {
+        try { data = JSON.parse(data.body); } catch (e) {}
+      }
+
+      const markets = data?.data?.markets || data?.markets || data?.data?.event?.markets || [];
+      for (const m of markets) {
+        if (String(m.marketId) === String(marketId) || String(m.id) === String(marketId)) {
+          if (!specifier || String(m.specifier || m.specifiers || '') === String(specifier)) {
+            const outcomes = m.outcomes || m.outcomeList || [];
+            for (const o of outcomes) {
+              if (String(o.outcomeId) === String(outcomeId) || String(o.id) === String(outcomeId)) {
+                const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
+                if (oOdds > 1.0) return oOdds;
+              }
+            }
+          }
+        }
+      }
+    } catch (err: any) {}
+    return null;
+  }
+
+  private parseSportyOrderResponse(status: number, rawText: string, contextLabel: string): PlaceOrderResult {
+    let data: any = null;
+    try { data = JSON.parse(rawText); } catch (e) {}
+
+    const bizCode = data?.bizCode ?? data?.code;
+    const isSuccessBiz = (bizCode === 0 || bizCode === '0' || bizCode === 10000 || bizCode === '10000') && (data?.success !== false);
+    const hasDataSuccess = data?.success === true;
+    const isOkStatus = status >= 200 && status < 300;
+
+    console.log(`[SportyBetAPI] placeOrder response [${contextLabel}]: status=${status}, bizCode=${bizCode ?? 'none'}, message=${data?.message ?? 'none'}, innerMsg=${data?.innerMsg ?? 'none'}, raw=${rawText.slice(0, 800)}`);
+
+    if (isOkStatus && (isSuccessBiz || (hasDataSuccess && bizCode === undefined))) {
+      const orderData = data?.data || data;
+      return {
+        success: true,
+        orderId: orderData?.orderId || orderData?.id || `SP-${Date.now()}`,
+        potentialWin: Number(orderData?.potentialWin || 0),
+        raw: data
+      };
+    }
+
+    const innerMsg = data?.innerMsg || data?.message || data?.msg || data?.data?.reason || data?.error;
+    const errorMsg = innerMsg || (rawText && rawText.length < 300 ? rawText : null) || `Order rejected by SportyBet API (HTTP ${status})`;
+    const bizCodeStr = bizCode !== undefined ? ` [BizCode: ${bizCode}]` : '';
+    const innerMsgPrefix = (data?.innerMsg && data?.message && data?.innerMsg !== data?.message) ? ` (${data.message})` : '';
+
+    return {
+      success: false,
+      error: `${errorMsg}${innerMsgPrefix}${bizCodeStr}`,
+      raw: data || rawText
+    };
+  }
+
   async resolveShareCode(shareCode: string): Promise<SportyShareResult> {
     try {
       const url = `${this.baseUrl}/orders/share/${shareCode}`;
-      const res = await fetch(url, {
+      const res = await this.request(url, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Accept': 'application/json, text/plain, */*',
@@ -34,31 +434,45 @@ export class SportyBetAPI {
           'origin': 'https://www.sportybet.com',
           'referer': 'https://www.sportybet.com/ng/'
         }
-      });
+      }, undefined, 8000);
 
       if (!res.ok) {
         return { success: false, error: `HTTP error ${res.status}` };
       }
 
       const data: any = await res.json();
-      // SportyBet share response structure: { bizCode: 0, message: "OK", data: { outcomes: [...], totalOdds: 5.42, ... } }
       if (data && (data.bizCode === 0 || data.code === 0 || data.data)) {
         const payload = data.data || data;
+        const ticket = payload?.ticket || payload?.data?.ticket || payload;
+        const rawOdds = ticket?.displayTotalOdds ?? payload?.displayTotalOdds ?? payload?.totalOdds ?? payload?.odds ?? payload?.sumOdds ?? payload?.rate ?? 1.0;
+        let odds = Number(rawOdds);
+        if (isNaN(odds)) odds = 1.0;
+
+        if (odds <= 1.0) {
+          for (const key of Object.keys(payload)) {
+            const val = Number(payload[key]);
+            if (!isNaN(val) && val > 1.0 && (key.toLowerCase().includes('odd') || key.toLowerCase().includes('rate') || key.toLowerCase().includes('sum'))) {
+              odds = val;
+              break;
+            }
+          }
+        }
+
+        const outcomes = payload.outcomes || payload.bets || payload.list || ticket.selections || ticket.outcomes || [];
         return {
           success: true,
-          outcomes: payload.outcomes || payload.bets || [],
-          totalOdds: Number(payload.totalOdds || payload.odds || 1.0),
+          outcomes,
+          totalOdds: odds,
           raw: data
         };
       }
 
       return { success: false, error: data?.message || 'Invalid booking code or expired share' };
     } catch (err: any) {
-      return { success: false, error: err.message };
+      return { success: false, error: err.message || 'Failed to resolve share code' };
     }
   }
 
-  // Verified POST /api/ng/orders/order request schema and headers
   async placeOrder(params: {
     bookingCode: string;
     stake: number;
@@ -66,69 +480,277 @@ export class SportyBetAPI {
     sessionToken?: string;
     preferFlex?: boolean;
   }): Promise<PlaceOrderResult> {
-    try {
-      const url = `${this.baseUrl}/orders/order`;
-      const body: Record<string, any> = {
-        bookingCode: params.bookingCode,
-        stake: params.stake,
-        autoOddsChange: 1, // Accept odds changes
-        clientType: 'web',
-        p: 'web'
-      };
+    const shareRes = await this.resolveShareCode(params.bookingCode);
+    if (!shareRes.success || !shareRes.raw || !shareRes.raw.data || !shareRes.raw.data.ticket) {
+      return { success: false, error: `Failed to resolve booking code ${params.bookingCode} for order placement: ${shareRes.error || 'Invalid ticket'}` };
+    }
 
-      // Optional FlexiBet / Cut preference if requested (only applied by SportyBet when ticket qualifies)
-      if (params.preferFlex) {
-        body.flex = true;
+    const ticket = shareRes.raw.data.ticket || shareRes.raw.data || {};
+    const stakeMinor = Math.round(params.stake * 100);
+
+    const rawSelections = ticket.selections || ticket.outcomes || shareRes.outcomes || [];
+    const unavailableOutcomes = shareRes.raw?.data?.unavailableOutcomes || shareRes.raw?.unavailableOutcomes || ticket.unavailableOutcomes || [];
+    const unavailableEventIds = new Set(unavailableOutcomes.map((u: any) => String(u.eventId || u.matchId || u.id || '')));
+
+    const topOutcomes = shareRes.raw?.data?.outcomes || shareRes.raw?.outcomes || shareRes.outcomes || [];
+    const activeTopEventIds = new Set(topOutcomes.map((ev: any) => String(ev.eventId || ev.matchId || ev.id || '')));
+
+    const mappedSelections: any[] = [];
+    let hasPrematch = false;
+    let hasLive = false;
+
+    for (let idx = 0; idx < rawSelections.length; idx++) {
+      const s = rawSelections[idx];
+      const evId = String(s.eventId || s.matchId || '');
+
+      if (unavailableEventIds.has(evId)) continue;
+      if (activeTopEventIds.size > 0 && evId && !activeTopEventIds.has(evId)) continue;
+
+      let oddsVal = Number(
+        s.odds ?? s.displayOdds ?? s.price ?? s.decimalOdds ?? s.backOdds ?? s.oddsRate ?? s.oddsValue ?? s.outcomeOdds ?? s.marketOdds ?? s.rate ?? s.ticketOdds ?? s.euOdds ?? s.liveOdds ?? 1.0
+      );
+
+      if (oddsVal <= 1.0 && s.markets && Array.isArray(s.markets)) {
+        for (const m of s.markets) {
+          if (!s.marketId || String(m.marketId) === String(s.marketId) || String(m.id) === String(s.marketId)) {
+            const mOutcomes = m.outcomes || m.outcomeList || [];
+            for (const o of mOutcomes) {
+              if (!s.outcomeId || String(o.outcomeId) === String(s.outcomeId) || String(o.id) === String(s.outcomeId)) {
+                const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || o.rate || 1.0);
+                if (oOdds > 1.0) { oddsVal = oOdds; break; }
+              }
+            }
+          }
+          if (oddsVal > 1.0) break;
+        }
       }
 
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'operid': CONFIG.sportyOperId || '1',
-        'clientid': CONFIG.sportyClientId || 'web',
-        'platform': 'web',
-        'origin': 'https://www.sportybet.com',
-        'referer': 'https://www.sportybet.com/ng/'
-      };
-
-      if (params.sessionToken) {
-        headers['cookie'] = params.sessionToken;
+      if (oddsVal <= 1.0 && topOutcomes.length > 0) {
+        for (const evObj of topOutcomes) {
+          const topEvId = String(evObj.eventId || evObj.matchId || evObj.id || '');
+          if (topEvId === evId) {
+            const markets = evObj.markets || evObj.marketList || [];
+            for (const m of markets) {
+              const mId = String(m.marketId || m.id || '');
+              const mSpec = String(m.specifier || m.specifiers || '');
+              if (mId === String(s.marketId || '') && (!s.specifier || mSpec === String(s.specifier))) {
+                const mOutcomes = m.outcomes || m.outcomeList || [];
+                for (const o of mOutcomes) {
+                  const oId = String(o.outcomeId || o.id || '');
+                  if (oId === String(s.outcomeId || '')) {
+                    const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || o.rate || 1.0);
+                    if (oOdds > 1.0) { oddsVal = oOdds; break; }
+                  }
+                }
+              }
+              if (oddsVal > 1.0) break;
+            }
+          }
+          if (oddsVal > 1.0) break;
+        }
       }
 
-      let res = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body)
+      if ((isNaN(oddsVal) || oddsVal <= 1.0) && evId && s.marketId && s.outcomeId) {
+        const liveOdds = await this.fetchLiveSelectionOdds(evId, s.marketId, s.specifier || s.specifiers || '', s.outcomeId);
+        if (liveOdds && liveOdds > 1.0) oddsVal = liveOdds;
+      }
+
+      if (isNaN(oddsVal) || oddsVal <= 1.0) {
+        throw new Error(`Invalid or missing odds for selection #${idx + 1}`);
+      }
+
+      const prodId = Number(s.productId || 3);
+      if (prodId === 1 || prodId === 3) hasPrematch = true;
+      if (prodId === 2) hasLive = true;
+
+      mappedSelections.push({
+        id: s.id || s.selectionId || String(idx + 1),
+        odds: String(oddsVal),
+        probability: Number(s.probability || 0.5),
+        marketId: String(s.marketId || ''),
+        specifier: String(s.specifier || s.specifiers || ''),
+        outcomeId: String(s.outcomeId || ''),
+        eventId: evId,
+        productId: prodId,
+        sportId: s.sportId || 'sr:sport:1'
       });
+    }
 
-      let data: any = await res.json();
+    const numSelections = mappedSelections.length;
+    if (numSelections === 0) {
+      throw new Error(`All selections in booking code ${params.bookingCode} were filtered out.`);
+    }
 
-      // Safe fallback: if flex flag caused rejection (e.g., ticket ineligible), retry once without flex
-      if (params.preferFlex && data && data.bizCode !== 0 && data.code !== 0) {
-        delete body.flex;
-        res = await fetch(url, {
+    let subBizType = 3;
+    if (hasPrematch && !hasLive) subBizType = 1;
+    else if (!hasPrematch && hasLive) subBizType = 2;
+
+    const rawOrderType = Number(ticket.orderType);
+    const orderType = (rawOrderType === 1 || rawOrderType === 2 || rawOrderType === 3) ? rawOrderType : (numSelections > 1 ? 2 : 1);
+
+    let bets: any[] = [];
+    let totalStake = 0;
+
+    if (orderType === 3) {
+      bets = (ticket.bets && ticket.bets.length > 0) ? ticket.bets.map((b: any) => ({
+        selectedSystems: b.selectedSystems || [numSelections],
+        stake: { value: stakeMinor }
+      })) : [{ selectedSystems: [numSelections], stake: { value: stakeMinor } }];
+      totalStake = stakeMinor * bets.length;
+    } else if (orderType === 2) {
+      bets = [{ selectedSystems: [numSelections], stake: { value: stakeMinor } }];
+      totalStake = stakeMinor;
+    } else {
+      bets = mappedSelections.map(() => ({
+        selectedSystems: [1],
+        stake: { value: stakeMinor },
+        selectionRefs: [{ selectionIndex: 0 }]
+      }));
+      totalStake = stakeMinor * numSelections;
+    }
+
+    const body: Record<string, any> = {
+      bizType: 1,
+      subBizType,
+      orderType,
+      ticket: {
+        selections: mappedSelections,
+        bets
+      },
+      paymentType: 0,
+      totalStake,
+      autoOddsChange: 1,
+      acceptChanges: 1,
+      currency: "NGN",
+      clientType: 'wap',
+      p: 'wap',
+      flex: false
+    };
+
+    if (params.preferFlex) {
+      body.flex = true;
+    }
+
+    const url = `${this.baseUrl}/orders/order`;
+    let cookieHeader = params.sessionToken ? params.sessionToken.trim() : '';
+
+    let operIdVal = CONFIG.sportyOperId || process.env.SPORTY_OPER_ID || '2';
+    if (String(operIdVal).toLowerCase() === 'ng' || String(operIdVal).toLowerCase() === 'nigeria') operIdVal = '2';
+
+    let clientIdVal = CONFIG.sportyClientId || process.env.SPORTY_CLIENT_ID || 'wap';
+    if (String(clientIdVal).toLowerCase() === 'web') clientIdVal = 'wap';
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'X-Requested-With': 'XMLHttpRequest',
+      'operid': String(operIdVal),
+      'clientid': String(clientIdVal),
+      'platform': String(clientIdVal),
+      'origin': 'https://www.sportybet.com',
+      'referer': 'https://www.sportybet.com/ng/m/'
+    };
+
+    if (cookieHeader && cookieHeader.toLowerCase() !== 'undefined' && cookieHeader.toLowerCase() !== 'null') {
+      headers['cookie'] = cookieHeader;
+      if (!cookieHeader.includes('=') && !cookieHeader.includes(';')) {
+        headers['authorization'] = `Bearer ${cookieHeader}`;
+        headers['x-token'] = cookieHeader;
+      }
+    }
+
+    body.clientType = clientIdVal;
+    body.p = clientIdVal;
+
+    const relayUrlEnv = process.env.SPORTY_RELAY_URL;
+    const userAgentHeader = headers['User-Agent'] || 'Mozilla/5.0';
+
+    let cipherSession: { aesKey: any; transId: string };
+    try {
+      cipherSession = await getSportyCipherSession(cookieHeader, userAgentHeader, async (cUrl: string, cHeaders: Record<string, string>, cBody: string) => {
+        if (relayUrlEnv && relayUrlEnv.trim().length > 0) {
+          const relayUrl = relayUrlEnv.trim().replace(/\/$/, '');
+          const relaySecret = process.env.SPORTY_RELAY_SECRET || 'sporty-ng-relay';
+          const rRes = await undiciFetch(`${relayUrl}/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-relay-secret': relaySecret },
+            body: JSON.stringify({ url: cUrl, method: 'POST', headers: cHeaders, body: cBody })
+          });
+          const rData = await rRes.json() as any;
+          return { status: rData?.status || 200, body: typeof rData?.body === 'string' ? rData.body : JSON.stringify(rData?.body || {}) };
+        } else {
+          const dRes = await this.request(cUrl, { method: 'POST', headers: cHeaders, body: cBody });
+          return { status: dRes.status, body: await dRes.text() };
+        }
+      });
+    } catch (cipherErr: any) {
+      return { success: false, error: `Cipher handshake failed: ${cipherErr.message}` };
+    }
+
+    const { aesKey, transId } = cipherSession;
+    const plaintextJson = JSON.stringify(body);
+    const encryptedBody = encryptSportyPayload(plaintextJson, aesKey);
+
+    headers['transId'] = transId;
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    headers['Traceid'] = crypto.randomBytes(12).toString('hex');
+
+    if (relayUrlEnv && relayUrlEnv.trim().length > 0) {
+      const relayUrl = relayUrlEnv.trim().replace(/\/$/, '');
+      const relaySecret = process.env.SPORTY_RELAY_SECRET || 'sporty-ng-relay';
+      try {
+        const relayRes = await undiciFetch(`${relayUrl}/relay`, {
           method: 'POST',
-          headers,
-          body: JSON.stringify(body)
+          headers: { 'Content-Type': 'application/json', 'x-relay-secret': relaySecret },
+          body: JSON.stringify({ url, method: 'POST', headers, body: encryptedBody })
         });
-        data = await res.json();
+        const relayData = await relayRes.json() as any;
+        const targetStatus = relayData?.status || 200;
+        const targetBody = relayData?.body;
+        if (!targetBody) return { success: false, error: `Relay returned empty response body` };
+        const rawText = typeof targetBody === 'string' ? targetBody : JSON.stringify(targetBody);
+        const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
+        return this.parseSportyOrderResponse(targetStatus, decryptedText, `Relay[${relayUrl}]`);
+      } catch (err: any) {
+        return { success: false, error: `Nigerian Relay error: ${err.message}` };
       }
+    }
 
-      // SportyBet order placement response: { bizCode: 0, data: { orderId: "...", potentialWin: 250.00 } }
-      if (data && (data.bizCode === 0 || data.code === 0)) {
-        const orderData = data.data || {};
-        return {
-          success: true,
-          orderId: orderData.orderId || orderData.id || `SP-${Date.now()}`,
-          potentialWin: Number(orderData.potentialWin || (params.stake * 2)),
-          raw: data
-        };
+    if (this.proxyDispatchers.length > 0) {
+      let lastConfiguredErr: any = null;
+      for (let i = 0; i < this.proxyDispatchers.length; i++) {
+        const disp = this.proxyDispatchers[i];
+        const pUri = this.proxyUrlStrs[i] || `Proxy #${i + 1}`;
+        try {
+          const res = await this.request(url, { method: 'POST', headers, body: encryptedBody }, disp, 35000);
+          const rawText = await res.text();
+          const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
+          const parsedRes = this.parseSportyOrderResponse(res.status, decryptedText, pUri);
+          if (parsedRes.raw?.bizCode === 19414) cipherSessionCache.clear();
+          if (parsedRes.success) return parsedRes;
+          lastConfiguredErr = new Error(parsedRes.error);
+        } catch (err: any) {
+          lastConfiguredErr = new Error(`${pUri} failed: ${err.message}`);
+        }
       }
+      return { success: false, error: lastConfiguredErr?.message || 'All proxies failed' };
+    }
 
-      return { success: false, error: data?.message || data?.msg || 'Order rejected by SportyBet API' };
+    try {
+      const freeProxies = await this.fetchNigeriaProxies();
+      const liveProxy = await this.findFastestLiveProxy(freeProxies);
+      if (!liveProxy) return { success: false, error: 'No working Nigerian proxy found' };
+
+      const res = await this.request(url, { method: 'POST', headers, body: encryptedBody }, liveProxy.dispatcher, 15000);
+      const rawText = await res.text();
+      const decryptedText = decryptSportyResponse(rawText, cipherSession.aesKey);
+      const parsedRes = this.parseSportyOrderResponse(res.status, decryptedText, liveProxy.uri);
+      if (parsedRes.raw?.bizCode === 19414) cipherSessionCache.clear();
+      return parsedRes;
     } catch (err: any) {
-      return { success: false, error: err.message };
+      return { success: false, error: `Free proxy pool failed: ${err.message}` };
     }
   }
 }
