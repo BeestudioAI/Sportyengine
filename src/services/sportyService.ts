@@ -634,7 +634,8 @@ export class SportyBetAPI {
       orderType,
       ticket: {
         selections: mappedSelections,
-        bets
+        bets,
+        oddsChangeType: 1
       },
       actualPayAmount: totalStake,
       paymentType: 0
