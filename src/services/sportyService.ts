@@ -400,6 +400,14 @@ export class SportyBetAPI {
 
     console.log(`[SportyBetAPI] placeOrder response [${contextLabel}]: status=${status}, bizCode=${bizCode ?? 'none'}, message=${data?.message ?? 'none'}, innerMsg=${data?.innerMsg ?? 'none'}, raw=${rawText.slice(0, 800)}`);
 
+    if (String(bizCode) === '4300' || bizCode === 4300) {
+      return {
+        success: false,
+        error: 'SportyBet rejected this slip combination (risk limit or restricted market combination) [BizCode: 4300]',
+        raw: data || rawText
+      };
+    }
+
     if (isOkStatus && (isSuccessBiz || (hasDataSuccess && bizCode === undefined))) {
       const orderData = data?.data || data;
       return {
@@ -538,12 +546,24 @@ export class SportyBetAPI {
           }
         }
 
-        if (validSelections.length === 0) {
+        const seenEventIds = new Set<string>();
+        const uniqueValidSelections: any[] = [];
+        for (const sel of validSelections) {
+          const selEvId = String(sel.eventId || sel.matchId || '');
+          if (selEvId && seenEventIds.has(selEvId)) {
+            continue; // deduplicate same-match selections (avoids 4300 multiple error)
+          }
+          if (selEvId) seenEventIds.add(selEvId);
+          uniqueValidSelections.push(sel);
+        }
+        const validSelectionsFinal = uniqueValidSelections;
+
+        if (validSelectionsFinal.length === 0) {
           return { success: false, error: 'All matches in this booking code have already started or closed.' };
         }
 
         let computedOdds = 1.0;
-        for (const s of validSelections) {
+        for (const s of validSelectionsFinal) {
           const sOdds = Number(s.odds || 1.0);
           if (sOdds > 1.0) {
             computedOdds *= sOdds;
@@ -551,17 +571,17 @@ export class SportyBetAPI {
         }
 
         if (ticket) {
-          ticket.selections = validSelections;
-          if (validSelections.length === 1) {
+          ticket.selections = validSelectionsFinal;
+          if (validSelectionsFinal.length === 1) {
             ticket.orderType = 1;
             ticket.bets = [{
               stake: { value: 10000 },
               selectionRefs: [{ selectionIndex: 0 }]
             }];
-          } else if (validSelections.length >= 2) {
+          } else if (validSelectionsFinal.length >= 2) {
             ticket.orderType = 2;
             ticket.bets = [{
-              selectedSystems: [validSelections.length],
+              selectedSystems: [validSelectionsFinal.length],
               stake: { value: 10000 }
             }];
           }
@@ -569,7 +589,7 @@ export class SportyBetAPI {
 
         return {
           success: true,
-          outcomes: validSelections,
+          outcomes: validSelectionsFinal,
           totalOdds: computedOdds > 1.0 ? computedOdds : rawOdds,
           raw: data
         };
