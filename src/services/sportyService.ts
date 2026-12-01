@@ -1315,12 +1315,12 @@ export class SportyBetAPI {
         baseHeaders['cookie'] = cookieHeader;
       }
 
-      const loginUrl = 'https://www.sportybet.com/api/ng/patron/account/login';
+      const loginUrl = 'https://www.sportybet.com/api/ng/patron/accessToken';
+      const md5Password = crypto.createHash('md5').update(plainPass).digest('hex');
       const loginPayload = {
         username: account.sportyPhone,
-        password: plainPass,
-        deviceId: devId,
-        deviceCh: 'wap'
+        password: md5Password,
+        keepSignedIn: true
       };
 
       let targetStatus = 200;
@@ -1390,6 +1390,8 @@ export class SportyBetAPI {
       const encryptedBody = encryptSportyPayload(JSON.stringify(loginPayload), cipherSession.aesKey);
       const cipherHeaders = {
         ...baseHeaders,
+        'DeviceId': devId,
+        'Fingerprint': devId,
         'transId': cipherSession.transId,
         'Traceid': crypto.randomBytes(12).toString('hex')
       };
