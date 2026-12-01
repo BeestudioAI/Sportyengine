@@ -1315,6 +1315,7 @@ export class SportyBetAPI {
         baseHeaders['cookie'] = cookieHeader;
       }
 
+      // Relay cookies extraction marker v2
       const rawPhone = account.sportyPhone.trim();
       const normalizedPhone = rawPhone.replace(/^(\+?234|0)/, '');
       const loginUrl = 'https://www.sportybet.com/api/ng/patron/accessToken';
