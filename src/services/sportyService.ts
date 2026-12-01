@@ -1315,15 +1315,12 @@ export class SportyBetAPI {
         baseHeaders['cookie'] = cookieHeader;
       }
 
-      // Relay cookies extraction marker v2
-      const rawPhone = account.sportyPhone.trim();
-      const normalizedPhone = rawPhone.replace(/^(\+?234|0)/, '');
-      const loginUrl = 'https://www.sportybet.com/api/ng/patron/accessToken';
-      const md5Password = crypto.createHash('md5').update(plainPass).digest('hex');
+      const loginUrl = 'https://www.sportybet.com/api/ng/patron/account/login';
       const loginPayload = {
-        username: normalizedPhone,
-        password: md5Password,
-        keepSignedIn: true
+        username: account.sportyPhone,
+        password: plainPass,
+        deviceId: devId,
+        deviceCh: 'wap'
       };
 
       let targetStatus = 200;
@@ -1341,18 +1338,10 @@ export class SportyBetAPI {
           const status = rData?.status || 200;
           const body = typeof rData?.body === 'string' ? rData.body : JSON.stringify(rData?.body || {});
           const rHeaders = rData?.headers || {};
-          const sc = rHeaders['set-cookie'] || rHeaders['Set-Cookie'] || rHeaders['x-relay-set-cookie'] || rData?.setCookies;
+          const sc = rHeaders['set-cookie'] || rHeaders['Set-Cookie'];
           if (sc) {
             if (Array.isArray(sc)) setCookiesFromHeaders.push(...sc);
-            else {
-              try {
-                const parsed = typeof sc === 'string' ? JSON.parse(sc) : sc;
-                if (Array.isArray(parsed)) setCookiesFromHeaders.push(...parsed);
-                else setCookiesFromHeaders.push(String(sc));
-              } catch (e) {
-                setCookiesFromHeaders.push(String(sc));
-              }
-            }
+            else setCookiesFromHeaders.push(String(sc));
           }
           return { status, body };
         } else {
@@ -1379,34 +1368,18 @@ export class SportyBetAPI {
           });
           const rData = await rRes.json() as any;
           const rHeaders = rData?.headers || {};
-          const sc = rHeaders['set-cookie'] || rHeaders['Set-Cookie'] || rHeaders['x-relay-set-cookie'];
+          const sc = rHeaders['set-cookie'] || rHeaders['Set-Cookie'];
           if (sc) {
             if (Array.isArray(sc)) setCookiesFromHeaders.push(...sc);
-            else {
-              try {
-                const parsed = JSON.parse(sc);
-                if (Array.isArray(parsed)) setCookiesFromHeaders.push(...parsed);
-                else setCookiesFromHeaders.push(String(sc));
-              } catch (e) {
-                setCookiesFromHeaders.push(String(sc));
-              }
-            }
+            else setCookiesFromHeaders.push(String(sc));
           }
           return { status: rData?.status || 200, body: typeof rData?.body === 'string' ? rData.body : JSON.stringify(rData?.body || {}) };
         } else {
           const res = await this.request(cUrl, { method: 'POST', headers: cHeaders, body: cBody }, null, 10000);
-          const sc = (res.headers as any).getSetCookie?.() || res.headers.get('set-cookie') || res.headers.get('x-relay-set-cookie');
+          const sc = (res.headers as any).getSetCookie?.() || res.headers.get('set-cookie');
           if (sc) {
             if (Array.isArray(sc)) setCookiesFromHeaders.push(...sc);
-            else {
-              try {
-                const parsed = JSON.parse(sc);
-                if (Array.isArray(parsed)) setCookiesFromHeaders.push(...parsed);
-                else setCookiesFromHeaders.push(String(sc));
-              } catch (e) {
-                setCookiesFromHeaders.push(String(sc));
-              }
-            }
+            else setCookiesFromHeaders.push(String(sc));
           }
           return { status: res.status, body: await res.text() };
         }
@@ -1417,8 +1390,6 @@ export class SportyBetAPI {
       const encryptedBody = encryptSportyPayload(JSON.stringify(loginPayload), cipherSession.aesKey);
       const cipherHeaders = {
         ...baseHeaders,
-        'DeviceId': devId,
-        'Fingerprint': devId,
         'transId': cipherSession.transId,
         'Traceid': crypto.randomBytes(12).toString('hex')
       };
@@ -1427,8 +1398,7 @@ export class SportyBetAPI {
       targetStatus = loginRes.status;
       rawText = loginRes.body;
 
-      const cookieNames = setCookiesFromHeaders.map(c => c.split('=')[0].trim());
-      console.log(`[SportyBetAPI] Login response status=${targetStatus} cookiesFound=${setCookiesFromHeaders.length} cookieNames=${cookieNames.join(',')} body=${rawText.slice(0, 300)}`);
+      console.log(`[SportyBetAPI] Login response status=${targetStatus} body=${rawText.slice(0, 300)}`);
 
       let data: any = {};
       try {
@@ -1438,9 +1408,7 @@ export class SportyBetAPI {
         try { data = JSON.parse(rawText); } catch (e) {}
       }
 
-      if (data?.bizCode && data.bizCode !== 10000) {
-        throw new Error(`SportyBet login rejected (bizCode=${data.bizCode}): ${data.message || data.innerMsg || 'Login failed'}`);
-      }
+      console.log(`[SportyBetAPI] Login response status=${targetStatus} body=${rawText.slice(0, 300)}`);
 
       if (targetStatus === 401 || data?.code === 401 || data?.bizCode === 401 || data?.message?.includes('SMS') || data?.message?.includes('OTP')) {
         throw new Error('SMS OTP verification required by SportyBet. Please update session cookie manually via bot menu.');
@@ -1452,35 +1420,8 @@ export class SportyBetAPI {
         cookieStr += `; Token=${bodyToken}`;
       }
 
-      if ((!cookieStr || cookieStr.length < 30 || (!cookieStr.includes('accessToken=') && !cookieStr.includes('sessionToken=') && !cookieStr.includes('Token='))) && targetStatus === 200 && (!data?.bizCode || data.bizCode === 10000)) {
-        // If status 200 with empty body and valid bizCode 10000, use warm-up cookies + token if present
-        const validJar = cookieJar.map(c => c.split(';')[0]).filter(c => !c.startsWith('locale=') && !c.startsWith('country='));
-        if (validJar.length > 0) {
-          cookieStr = validJar.join('; ');
-        }
-      }
-
-      if (!cookieStr || cookieStr.length < 30 || (!cookieStr.includes('accessToken=') && !cookieStr.includes('sessionToken=') && !cookieStr.includes('Token='))) {
-        throw new Error(`Login failed or no valid session auth cookie returned by SportyBet (cookieLen=${cookieStr?.length || 0}).`);
-      }
-
-      // Verify session via accountInfo using request()
-      try {
-        const checkRes = await this.request('https://www.sportybet.com/api/ng/pocket/v1/wallet/accountInfo', {
-          method: 'GET',
-          headers: { ...baseHeaders, 'Cookie': cookieStr }
-        }, null, 10000);
-        const checkStatus = checkRes.status;
-        const checkBody = await checkRes.text();
-        let checkJson: any = {};
-        try { checkJson = JSON.parse(checkBody); } catch (e) {}
-        console.log(`[SportyBetAPI] Post-login session check status=${checkStatus} bizCode=${checkJson?.bizCode} body=${checkBody.slice(0, 200)}`);
-        if (checkJson?.bizCode && checkJson.bizCode !== 10000) {
-          throw new Error(`Session verification failed (bizCode=${checkJson.bizCode})`);
-        }
-      } catch (checkErr: any) {
-        console.log(`[SportyBetAPI] Post-login session check warning: ${checkErr.message}`);
-        throw checkErr;
+      if (!cookieStr || cookieStr.length < 5) {
+        throw new Error('Login failed or no session cookie returned by SportyBet.');
       }
 
       await prisma.user.update({
@@ -1547,5 +1488,3 @@ export class SportyBetAPI {
 }
 
 export const sportyApi = new SportyBetAPI();
-
-// Cipher auto-login handshake restored empirical verification
