@@ -1400,7 +1400,10 @@ export class SportyBetAPI {
       );
 
       const rawPhone = account.sportyPhone.trim();
-      const normalizedPhone = rawPhone.replace(/^(\+?234|0)/, "");
+      const digitsOnly = rawPhone.replace(/\D/g, "");
+      const normalizedPhone = digitsOnly.startsWith("234") && digitsOnly.length === 13
+        ? "0" + digitsOnly.slice(3)
+        : digitsOnly;
       const loginUrl = "https://www.sportybet.com/api/ng/patron/accessToken";
       const md5Password = crypto.createHash("md5").update(plainPass).digest("hex");
       const fingerprint = crypto.createHash("sha256").update(devId).digest("hex").slice(0, 32);
@@ -1454,7 +1457,7 @@ export class SportyBetAPI {
         try { data = JSON.parse(rawText); } catch {}
       }
 
-      // Attempt B fallback: form-encoded payload -> Content-Type: text/plain (matching eG interceptor)
+      // Attempt B fallback: form-encoded payload -> Content-Type: text/plain
       if (data?.bizCode === 19999) {
         console.log("[SportyBetAPI] JSON login returned bizCode=19999, retrying with URLSearchParams + text/plain...");
         const freshCipher = await getSportyPatronCipherSession(
