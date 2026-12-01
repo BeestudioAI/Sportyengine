@@ -11,6 +11,16 @@ export function isAdminUser(user: { role?: string | null; telegramId?: string | 
 }
 
 // Unified entitlement helper
+
+export function hasActiveAccess(user: { role?: string | null; telegramId?: string | null; isBlocked?: boolean | null; isFreePass?: boolean | null; subscriptionExpiresAt?: Date | null } | null, telegramId?: string): boolean {
+  if (!user || user.isBlocked) return false;
+  const tId = telegramId || user.telegramId || undefined;
+  if (isAdminUser(user, tId)) return true;
+  if (user.isFreePass) return true;
+  if (user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > new Date()) return true;
+  return false;
+}
+
 export function hasActiveSubscription(user: { role?: string | null; telegramId?: string | null; isBlocked?: boolean | null; isFreePass?: boolean | null; subscriptionExpiresAt?: Date | null } | null, telegramId?: string): boolean {
   if (!user || user.isBlocked) return false;
   const tId = telegramId || user.telegramId || undefined;
@@ -26,6 +36,60 @@ export function setupBot(): Telegraf {
   }
 
   const bot = new Telegraf(CONFIG.telegramToken);
+
+  // Strict access control middleware
+  bot.use(async (ctx: any, next: any) => {
+    try {
+      const from = ctx.from;
+      if (!from) return next();
+      const telegramId = from.id.toString();
+
+      let user = await prisma.user.findUnique({ where: { telegramId } });
+      if (!user) {
+        user = await prisma.user.create({
+          data: {
+            telegramId,
+            username: from.username || null,
+            role: CONFIG.adminTelegramIds.includes(telegramId) ? "ADMIN" : "USER"
+          }
+        });
+      }
+
+      const active = hasActiveAccess(user, telegramId);
+      const msgText = ctx.message?.text || "";
+      const cbData = ctx.callbackQuery?.data || "";
+
+      const isStartCmd = msgText.startsWith("/start");
+      const isSubCb = cbData === "cb:subscribe" || cbData.startsWith("cb:pay:") || cbData === "cb:verify_pay";
+
+      if (!active && !isStartCmd && !isSubCb) {
+        await redis.del(`ui_state:${telegramId}`).catch(() => {});
+
+        const lockedText = 
+          `🔒 *Access Locked - Subscription Required*\n\n` +
+          `Your Telegram ID: \`${telegramId}\`\n` +
+          `Pass Status: 🔒 Locked (Subscription Required)\n\n` +
+          `To use the SportyBet Auto-Bet Engine, please subscribe for ₦1,000 / 30 days.`;
+
+        const lockedKeyboard = Markup.inlineKeyboard([
+          [Markup.button.callback("💳 Subscribe / Renew (₦1k/30d)", "cb:subscribe")]
+        ]);
+
+        if (ctx.callbackQuery) {
+          await ctx.answerCbQuery("❌ Subscription required!").catch(() => {});
+          return ctx.editMessageText(lockedText, { parse_mode: "Markdown", ...lockedKeyboard }).catch(() => {
+            return ctx.reply(lockedText, { parse_mode: "Markdown", ...lockedKeyboard });
+          });
+        }
+
+        return ctx.reply(lockedText, { parse_mode: "Markdown", ...lockedKeyboard });
+      }
+
+      return next();
+    } catch (err) {
+      return next();
+    }
+  });
 
   // Helper to render main dashboard view & keyboard
   async function renderDashboard(ctx: any, telegramId: string, isEdit = false) {
