@@ -191,9 +191,9 @@ async function getSportyPatronCipherSession(
   };
 }
 
-function encryptSportyPayload(plaintextJson: string, aesKey: any): string {
+function encryptSportyPayload(plaintext: string, aesKey: any): string {
   const iv = CryptoJS.lib.WordArray.random(16);
-  const encrypted = CryptoJS.AES.encrypt(plaintextJson, aesKey, {
+  const encrypted = CryptoJS.AES.encrypt(plaintext, aesKey, {
     iv: iv,
     mode: CryptoJS.mode.CBC,
     padding: CryptoJS.pad.Pkcs7
@@ -203,7 +203,22 @@ function encryptSportyPayload(plaintextJson: string, aesKey: any): string {
 
 function decryptSportyResponse(rawBody: string, aesKey: any): string {
   const trimmed = rawBody.trim().replace(/^"|"$/g, "");
-  if (!trimmed || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+  if (!trimmed) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const envelope = JSON.parse(trimmed);
+      if (envelope && typeof envelope.body === "string" && envelope.body.length > 16) {
+        const innerDecrypted = decryptSportyResponse(envelope.body, aesKey);
+        try {
+          const innerObj = JSON.parse(innerDecrypted);
+          return JSON.stringify({ ...envelope, ...innerObj, decryptedBody: innerObj });
+        } catch {
+          return JSON.stringify({ ...envelope, decryptedBody: innerDecrypted });
+        }
+      }
+    } catch {}
     return trimmed;
   }
   try {
@@ -1391,117 +1406,83 @@ export class SportyBetAPI {
 
       const buildCookieHeader = () => Array.from(cookieMap.values()).join("; ");
 
-      // Step 2: Obtain Mode 1 Patron Cipher session (/api/ng/patron/cipher -> { ursId, password })
-      console.log("[SportyBetAPI] Obtaining Mode 1 patron cipher session (/api/ng/patron/cipher)...");
-      const patronCipher = await getSportyPatronCipherSession(
-        buildCookieHeader(),
-        userAgent,
-        (cUrl, cHeaders, cBody) => relayRequest(cUrl, "POST", cHeaders, cBody)
-      );
-
       const digitsOnly = account.sportyPhone.trim().replace(/\D/g, "");
       const tenDigit = digitsOnly.startsWith("234") && digitsOnly.length === 13
         ? digitsOnly.slice(3)
         : digitsOnly.startsWith("0") && digitsOnly.length === 11
         ? digitsOnly.slice(1)
         : digitsOnly;
-      const normalizedPhone = `234${tenDigit}`;
+      const elevenDigit = `0${tenDigit}`;
+
       const loginUrl = "https://www.sportybet.com/api/ng/patron/accessToken";
       const md5Password = crypto.createHash("md5").update(plainPass).digest("hex");
       const fingerprint = crypto.createHash("sha256").update(devId).digest("hex").slice(0, 32);
 
-      const baseHeaders: Record<string, string> = {
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-NG,en;q=0.9",
-        "operid": "2",
-        "clientid": "wap",
-        "platform": "wap",
-        "origin": "https://www.sportybet.com",
-        "referer": "https://www.sportybet.com/ng/m/",
-        "User-Agent": userAgent,
-        "DeviceId": devId,
-        "Fingerprint": fingerprint,
-        "ursId": patronCipher.ursId,
-        "Traceid": crypto.randomBytes(12).toString("hex"),
+      const candidates: Array<{ label: string; formParams: Record<string, string> }> = [
+        { label: "11-digit", formParams: { username: elevenDigit, password: md5Password, keepSignedIn: "true" } },
+        { label: "10-digit", formParams: { username: tenDigit, password: md5Password, keepSignedIn: "true" } },
+        { label: "10-digit+cc", formParams: { username: tenDigit, password: md5Password, keepSignedIn: "true", phoneCountryCode: "234" } },
+      ];
+
+      let attempt: { status: number; rawText: string; data: any; decryptedText: string } = {
+        status: 500,
+        rawText: "",
+        data: {},
+        decryptedText: "",
       };
-      const initialCookie = buildCookieHeader();
-      if (initialCookie) {
-        baseHeaders["Cookie"] = initialCookie;
-        baseHeaders["cookie"] = initialCookie;
-      }
 
-      // Attempt A: JSON payload encrypted with Mode 1 /patron/cipher AES key + ursId header
-      const jsonLoginPayload = JSON.stringify({
-        username: normalizedPhone,
-        password: md5Password,
-        keepSignedIn: true,
-        phoneCountryCode: "234",
-      });
-      const encryptedJsonBody = encryptSportyPayload(jsonLoginPayload, patronCipher.aesKey);
-
-      let loginRes = await relayRequest(
-        loginUrl,
-        "POST",
-        {
-          ...baseHeaders,
-          "Content-Type": "application/json;charset=UTF-8",
-        },
-        encryptedJsonBody
-      );
-
-      let targetStatus = loginRes.status;
-      let rawText = loginRes.body;
-
-      let data: any = {};
-      try {
-        const decryptedText = decryptSportyResponse(rawText, patronCipher.aesKey);
-        data = JSON.parse(decryptedText);
-      } catch {
-        try { data = JSON.parse(rawText); } catch {}
-      }
-
-      // Attempt B fallback: form-encoded payload -> Content-Type: text/plain
-      if (data?.bizCode === 19999) {
-        console.log("[SportyBetAPI] JSON login returned bizCode=19999, retrying with URLSearchParams + text/plain...");
-        const freshCipher = await getSportyPatronCipherSession(
+      for (const candidate of candidates) {
+        console.log(`[SportyBetAPI] Obtaining Mode 1 patron cipher session (/api/ng/patron/cipher) [${candidate.label}]...`);
+        const patronCipher = await getSportyPatronCipherSession(
           buildCookieHeader(),
           userAgent,
           (cUrl, cHeaders, cBody) => relayRequest(cUrl, "POST", cHeaders, cBody)
         );
-        const formBody = new URLSearchParams({
-          username: normalizedPhone,
-          password: md5Password,
-          keepSignedIn: "true",
-          phoneCountryCode: "234",
-        }).toString();
-        const encryptedFormBody = encryptSportyPayload(formBody, freshCipher.aesKey);
-        const latestCookie = buildCookieHeader();
 
-        loginRes = await relayRequest(
-          loginUrl,
-          "POST",
-          {
-            ...baseHeaders,
-            "Content-Type": "text/plain",
-            "ursId": freshCipher.ursId,
-            "Traceid": crypto.randomBytes(12).toString("hex"),
-            ...(latestCookie ? { Cookie: latestCookie, cookie: latestCookie } : {}),
-          },
-          encryptedFormBody
-        );
-        targetStatus = loginRes.status;
-        rawText = loginRes.body;
-        data = {};
-        try {
-          const decryptedText = decryptSportyResponse(rawText, freshCipher.aesKey);
-          data = JSON.parse(decryptedText);
-        } catch {
-          try { data = JSON.parse(rawText); } catch {}
+        const formBody = new URLSearchParams(candidate.formParams).toString();
+        const encryptedFormBody = encryptSportyPayload(formBody, patronCipher.aesKey);
+
+        const latestCookie = buildCookieHeader();
+        const reqHeaders: Record<string, string> = {
+          "Accept": "application/json, text/plain, */*",
+          "Accept-Language": "en-NG,en;q=0.9",
+          "Content-Type": "text/plain",
+          "operid": "2",
+          "clientid": "wap",
+          "platform": "wap",
+          "origin": "https://www.sportybet.com",
+          "referer": "https://www.sportybet.com/ng/m/",
+          "User-Agent": userAgent,
+          "DeviceId": devId!,
+          "Fingerprint": fingerprint,
+          "ursId": patronCipher.ursId,
+          "Traceid": crypto.randomBytes(12).toString("hex"),
+          ...(latestCookie ? { Cookie: latestCookie, cookie: latestCookie } : {}),
+        };
+
+        const res = await relayRequest(loginUrl, "POST", reqHeaders, encryptedFormBody);
+        const decryptedText = decryptSportyResponse(res.body, patronCipher.aesKey);
+        let parsed: any = {};
+        try { parsed = JSON.parse(decryptedText); } catch {
+          try { parsed = JSON.parse(res.body); } catch {}
+        }
+
+        attempt = { status: res.status, rawText: res.body, data: parsed, decryptedText };
+        const cookieNames = Array.from(cookieMap.keys()).join(",");
+        console.log(`[SportyBetAPI] Login attempt [${candidate.label}] status=${res.status} bizCode=${parsed?.bizCode} cookies=[${cookieNames}] decrypted=${decryptedText.slice(0, 350)}`);
+
+        if (parsed?.bizCode === 10000) {
+          break;
+        }
+        if (parsed?.bizCode !== 11000 && parsed?.bizCode !== 11800 && parsed?.bizCode !== 19999) {
+          break;
         }
       }
 
+      const targetStatus = attempt.status;
+      const rawText = attempt.rawText;
+      const data = attempt.data;
       const cookieNames = Array.from(cookieMap.keys()).join(",");
-      console.log(`[SportyBetAPI] Login response status=${targetStatus} bizCode=${data?.bizCode} cookies=[${cookieNames}] body=${rawText.slice(0, 250)}`);
 
       if (targetStatus !== 200) {
         throw new Error(`SportyBet login HTTP ${targetStatus}: ${rawText.slice(0, 150)}`);
