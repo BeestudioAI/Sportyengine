@@ -1340,10 +1340,18 @@ export class SportyBetAPI {
           const status = rData?.status || 200;
           const body = typeof rData?.body === 'string' ? rData.body : JSON.stringify(rData?.body || {});
           const rHeaders = rData?.headers || {};
-          const sc = rHeaders['set-cookie'] || rHeaders['Set-Cookie'];
+          const sc = rHeaders['set-cookie'] || rHeaders['Set-Cookie'] || rHeaders['x-relay-set-cookie'] || rData?.setCookies;
           if (sc) {
             if (Array.isArray(sc)) setCookiesFromHeaders.push(...sc);
-            else setCookiesFromHeaders.push(String(sc));
+            else {
+              try {
+                const parsed = typeof sc === 'string' ? JSON.parse(sc) : sc;
+                if (Array.isArray(parsed)) setCookiesFromHeaders.push(...parsed);
+                else setCookiesFromHeaders.push(String(sc));
+              } catch (e) {
+                setCookiesFromHeaders.push(String(sc));
+              }
+            }
           }
           return { status, body };
         } else {
