@@ -1438,6 +1438,10 @@ export class SportyBetAPI {
         try { data = JSON.parse(rawText); } catch (e) {}
       }
 
+      if (data?.bizCode && data.bizCode !== 10000) {
+        throw new Error(`SportyBet login rejected (bizCode=${data.bizCode}): ${data.message || data.innerMsg || 'Login failed'}`);
+      }
+
       if (targetStatus === 401 || data?.code === 401 || data?.bizCode === 401 || data?.message?.includes('SMS') || data?.message?.includes('OTP')) {
         throw new Error('SMS OTP verification required by SportyBet. Please update session cookie manually via bot menu.');
       }
@@ -1448,16 +1452,19 @@ export class SportyBetAPI {
         cookieStr += `; Token=${bodyToken}`;
       }
 
-      if ((!cookieStr || cookieStr.length < 5) && targetStatus === 200) {
-        // If status 200 with empty body, use warm-up cookies + token if present
-        cookieStr = cookieJar.map(c => c.split(';')[0]).join('; ');
+      if ((!cookieStr || cookieStr.length < 30 || (!cookieStr.includes('accessToken=') && !cookieStr.includes('sessionToken=') && !cookieStr.includes('Token='))) && targetStatus === 200 && (!data?.bizCode || data.bizCode === 10000)) {
+        // If status 200 with empty body and valid bizCode 10000, use warm-up cookies + token if present
+        const validJar = cookieJar.map(c => c.split(';')[0]).filter(c => !c.startsWith('locale=') && !c.startsWith('country='));
+        if (validJar.length > 0) {
+          cookieStr = validJar.join('; ');
+        }
       }
 
-      if (!cookieStr || cookieStr.length < 5) {
-        throw new Error('Login failed or no session cookie returned by SportyBet.');
+      if (!cookieStr || cookieStr.length < 30 || (!cookieStr.includes('accessToken=') && !cookieStr.includes('sessionToken=') && !cookieStr.includes('Token='))) {
+        throw new Error(`Login failed or no valid session auth cookie returned by SportyBet (cookieLen=${cookieStr?.length || 0}).`);
       }
 
-      // Verify session via accountInfo
+      // Verify session via accountInfo using request()
       try {
         const checkRes = await this.request('https://www.sportybet.com/api/ng/pocket/v1/wallet/accountInfo', {
           method: 'GET',
@@ -1465,9 +1472,15 @@ export class SportyBetAPI {
         }, null, 10000);
         const checkStatus = checkRes.status;
         const checkBody = await checkRes.text();
-        console.log(`[SportyBetAPI] Post-login session check status=${checkStatus} body=${checkBody.slice(0, 200)}`);
+        let checkJson: any = {};
+        try { checkJson = JSON.parse(checkBody); } catch (e) {}
+        console.log(`[SportyBetAPI] Post-login session check status=${checkStatus} bizCode=${checkJson?.bizCode} body=${checkBody.slice(0, 200)}`);
+        if (checkJson?.bizCode && checkJson.bizCode !== 10000) {
+          throw new Error(`Session verification failed (bizCode=${checkJson.bizCode})`);
+        }
       } catch (checkErr: any) {
         console.log(`[SportyBetAPI] Post-login session check warning: ${checkErr.message}`);
+        throw checkErr;
       }
 
       await prisma.user.update({
