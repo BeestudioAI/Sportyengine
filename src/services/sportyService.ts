@@ -1362,9 +1362,14 @@ export class SportyBetAPI {
       targetStatus = loginRes1.status;
       rawText = loginRes1.body;
 
+      if (targetStatus === 404) {
+        console.log(`[SportyBetAPI] Login endpoint returned HTTP 404: ${rawText.slice(0, 200)}`);
+        throw new Error('SportyBet login endpoint returned HTTP 404. Please paste your session cookie via Update Session in the bot menu.');
+      }
+
       if (targetStatus !== 200 || !rawText || rawText.trim().startsWith('<')) {
-        console.log(`[SportyBetAPI] Login step blocked (status=${targetStatus}): ${rawText.slice(0, 200)}`);
-        throw new Error(`SportyBet login blocked by WAF (HTTP ${targetStatus}) — please try again or paste a session cookie via Update Session.`);
+        console.log(`[SportyBetAPI] Login step failed (status=${targetStatus}): ${rawText.slice(0, 200)}`);
+        throw new Error(`SportyBet login returned HTTP ${targetStatus} — please paste your session cookie via Update Session in the bot menu.`);
       }
 
       let data: any = {};
