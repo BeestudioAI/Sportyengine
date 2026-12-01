@@ -1399,8 +1399,13 @@ export class SportyBetAPI {
         (cUrl, cHeaders, cBody) => relayRequest(cUrl, "POST", cHeaders, cBody)
       );
 
-      const rawPhone = account.sportyPhone.trim();
-      const normalizedPhone = rawPhone.replace(/^(\+?234|0)/, "");
+      const digitsOnly = account.sportyPhone.trim().replace(/\D/g, "");
+      const tenDigit = digitsOnly.startsWith("234") && digitsOnly.length === 13
+        ? digitsOnly.slice(3)
+        : digitsOnly.startsWith("0") && digitsOnly.length === 11
+        ? digitsOnly.slice(1)
+        : digitsOnly;
+      const normalizedPhone = `234${tenDigit}`;
       const loginUrl = "https://www.sportybet.com/api/ng/patron/accessToken";
       const md5Password = crypto.createHash("md5").update(plainPass).digest("hex");
       const fingerprint = crypto.createHash("sha256").update(devId).digest("hex").slice(0, 32);
@@ -1430,6 +1435,7 @@ export class SportyBetAPI {
         username: normalizedPhone,
         password: md5Password,
         keepSignedIn: true,
+        phoneCountryCode: "234",
       });
       const encryptedJsonBody = encryptSportyPayload(jsonLoginPayload, patronCipher.aesKey);
 
@@ -1466,6 +1472,7 @@ export class SportyBetAPI {
           username: normalizedPhone,
           password: md5Password,
           keepSignedIn: "true",
+          phoneCountryCode: "234",
         }).toString();
         const encryptedFormBody = encryptSportyPayload(formBody, freshCipher.aesKey);
         const latestCookie = buildCookieHeader();
