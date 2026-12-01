@@ -1282,6 +1282,7 @@ export class SportyBetAPI {
       };
 
       let targetStatus = 200;
+      let targetBody = '';
       const cookieMap = new Map<string, string>();
       appendSetCookiesToMap(cookieMap, [sessionCookie]);
 
@@ -1294,16 +1295,21 @@ export class SportyBetAPI {
         const rRaw = await rRes.text();
         const rData = parseRelayJson(rRaw, rRes.status);
         targetStatus = rData?.status || 200;
+        targetBody = typeof rData?.body === 'string' ? rData.body : JSON.stringify(rData?.body ?? '');
         const rHeaders = rData?.headers || {};
         appendSetCookiesToMap(cookieMap, rHeaders['set-cookie'] || rHeaders['Set-Cookie'] || rData?.setCookies);
       } else {
         const res = await this.request(url, { method: 'GET', headers }, undefined, 10000);
         targetStatus = res.status;
+        targetBody = await res.text();
         const sc = (res.headers as any).getSetCookie?.() || res.headers.get('set-cookie');
         appendSetCookiesToMap(cookieMap, sc);
       }
 
-      if (targetStatus === 401) {
+      let parsedBody: any = {};
+      try { parsedBody = JSON.parse(targetBody); } catch {}
+
+      if (targetStatus === 401 || parsedBody?.bizCode === 401 || parsedBody?.code === 401) {
         if (account.sportyPhone && account.sportyPasswordEnc) {
           console.log(`[SportyBetAPI] keepSessionAlive received HTTP 401 for ${account.sportyPhone}. Triggering background auto-login...`);
           return await this.autoLoginSportyBet(account);
@@ -1501,35 +1507,13 @@ export class SportyBetAPI {
         cookieMap.set("Token", `Token=${bodyToken}`);
       }
 
-      const cookieStr = buildCookieHeader();
-      const hasAuthToken = /(?:^|;\s*)(?:accessToken|sessionToken|token|Token|sid|userId|uid)=/i.test(cookieStr);
-      if (!cookieStr || cookieStr.length < 30 || !hasAuthToken) {
-        throw new Error(`Login failed or insufficient session cookie returned by SportyBet (cookieLen=${cookieStr.length}, cookies=[${cookieNames}]).`);
-      }
-
-      // Step 3: Verify session through the Nigerian relay via accountInfo
-      const verifyHeaders: Record<string, string> = {
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-NG,en;q=0.9",
-        "operid": "2",
-        "clientid": "wap",
-        "platform": "wap",
-        "origin": "https://www.sportybet.com",
-        "referer": "https://www.sportybet.com/ng/m/",
-        "User-Agent": userAgent,
-        "Cookie": cookieStr,
-        "cookie": cookieStr,
-      };
-      const verifyRes = await relayRequest("https://www.sportybet.com/api/ng/pocket/v1/wallet/accountInfo", "GET", verifyHeaders);
-      let checkJson: any = {};
-      try { checkJson = JSON.parse(verifyRes.body); } catch {}
-      console.log(`[SportyBetAPI] Post-login accountInfo verification status=${verifyRes.status} bizCode=${checkJson?.bizCode}`);
-      if (verifyRes.status === 401 || (checkJson?.bizCode && checkJson.bizCode !== 10000)) {
-        throw new Error(`Post-login session check rejected (status=${verifyRes.status}, bizCode=${checkJson?.bizCode ?? "none"})`);
-      }
-
       const finalCookieStr = buildCookieHeader();
+      const hasAuthToken = /(?:^|;\s*)(?:accessToken|sessionToken|token|Token|userCert|sid|userId|usrId|uid)=/i.test(finalCookieStr);
+      if (!finalCookieStr || finalCookieStr.length < 30 || !hasAuthToken) {
+        throw new Error(`Login failed or insufficient session cookie returned by SportyBet (cookieLen=${finalCookieStr.length}, cookies=[${cookieNames}]).`);
+      }
 
+      // Persist the verified session cookies immediately after bizCode=10000
       await prisma.user.update({
         where: { id: account.id },
         data: { sessionUpdatedAt: new Date() }
@@ -1540,7 +1524,7 @@ export class SportyBetAPI {
         data: { encryptedPin: finalCookieStr, sessionUpdatedAt: new Date() }
       }).catch(() => {});
 
-      console.log(`[SportyBetAPI] Auto-login succeeded for ${account.sportyPhone} (cookieLen=${finalCookieStr.length})`);
+      console.log(`[SportyBetAPI] Auto-login succeeded for ${account.sportyPhone} (cookieLen=${finalCookieStr.length}, cookies=[${cookieNames}])`);
       return finalCookieStr;
     } catch (err: any) {
       throw new Error("Auto-login failed: " + err.message);
