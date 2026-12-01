@@ -451,47 +451,58 @@ export class SportyBetAPI {
     }
   }
 
-  private async fetchLiveSelectionOdds(eventId: string, marketId: string, specifier: string, outcomeId: string): Promise<number | null> {
-    const liveUrl = `${this.baseUrl}/facts/event?eventId=${encodeURIComponent(eventId)}`;
-    const relayUrlEnv = process.env.SPORTY_RELAY_URL;
-    let targetFetchUrl = liveUrl;
-    let fetchHeaders: Record<string, string> = {
-      'Accept': 'application/json, text/plain, */*',
+  private async fetchGetViaRelayOrDirect(
+    targetUrl: string,
+    extraHeaders: Record<string, string> = {},
+    timeoutMs = 12000
+  ): Promise<{ status: number; bodyText: string }> {
+    const headers: Record<string, string> = {
       'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
-      'operid': CONFIG.sportyOperId || '2',
-      'clientid': CONFIG.sportyClientId || 'wap',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'en-NG,en;q=0.9',
+      'operid': '2',
+      'clientid': 'wap',
       'platform': 'wap',
       'origin': 'https://www.sportybet.com',
-      'referer': 'https://www.sportybet.com/ng/m/'
+      'referer': 'https://www.sportybet.com/ng/m/',
+      ...extraHeaders,
     };
-    let dispatcherToUse = this.proxyDispatchers.length > 0 ? this.proxyDispatchers[0] : undefined;
 
+    const relayUrlEnv = process.env.SPORTY_RELAY_URL;
     if (relayUrlEnv && relayUrlEnv.trim().length > 0) {
       const relayUrl = relayUrlEnv.trim().replace(/\/$/, '');
       const relaySecret = process.env.SPORTY_RELAY_SECRET || 'sporty-ng-relay';
-      targetFetchUrl = `${relayUrl}/relay`;
-      fetchHeaders = { 'Content-Type': 'application/json', 'x-relay-secret': relaySecret };
-      dispatcherToUse = undefined;
+      try {
+        const rRes = await this.request(
+          `${relayUrl}/relay`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-relay-secret': relaySecret },
+            body: JSON.stringify({ url: targetUrl, method: 'GET', headers }),
+          },
+          undefined,
+          timeoutMs
+        );
+        const rRaw = await rRes.text();
+        const rData = parseRelayJson(rRaw, rRes.status);
+        const status = Number(rData?.status || 200);
+        const bodyText = typeof rData?.body === 'string' ? rData.body : JSON.stringify(rData?.body ?? '');
+        return { status, bodyText };
+      } catch (relayErr: any) {
+        console.warn(`[SportyBetAPI] Relay GET failed for ${targetUrl}, falling back to direct:`, relayErr.message);
+      }
     }
 
+    const res = await this.request(targetUrl, { method: 'GET', headers }, undefined, timeoutMs);
+    return { status: res.status, bodyText: await res.text() };
+  }
+
+  private async fetchLiveSelectionOdds(eventId: string, marketId: string, specifier: string, outcomeId: string): Promise<number | null> {
+    const liveUrl = `${this.baseUrl}/facts/event?eventId=${encodeURIComponent(eventId)}`;
     try {
-      const requestPayload = relayUrlEnv && relayUrlEnv.trim().length > 0 ? {
-        url: liveUrl,
-        method: 'GET',
-        headers: fetchHeaders
-      } : {};
-
-      const res = await this.request(targetFetchUrl, {
-        method: relayUrlEnv && relayUrlEnv.trim().length > 0 ? 'POST' : 'GET',
-        headers: fetchHeaders,
-        body: relayUrlEnv && relayUrlEnv.trim().length > 0 ? JSON.stringify(requestPayload) : undefined
-      }, dispatcherToUse, 20000);
-
-      const text = await res.text();
-      let data = parseRelayJson(text, res.status);
-      if (relayUrlEnv && relayUrlEnv.trim().length > 0 && data?.body) {
-        try { data = JSON.parse(data.body); } catch (e) {}
-      }
+      const { status, bodyText } = await this.fetchGetViaRelayOrDirect(liveUrl, {}, 15000);
+      if (status < 200 || status >= 300) return null;
+      const data = JSON.parse(bodyText);
 
       const markets = data?.data?.markets || data?.markets || data?.data?.event?.markets || [];
       for (const m of markets) {
@@ -572,23 +583,13 @@ export class SportyBetAPI {
   async resolveShareCode(shareCode: string): Promise<SportyShareResult> {
     try {
       const url = `${this.baseUrl}/orders/share/${shareCode}`;
-      const res = await this.request(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Accept': 'application/json, text/plain, */*',
-          'operid': CONFIG.sportyOperId || '1',
-          'clientid': CONFIG.sportyClientId || 'web',
-          'platform': 'web',
-          'origin': 'https://www.sportybet.com',
-          'referer': 'https://www.sportybet.com/ng/'
-        }
-      }, undefined, 8000);
+      const { status, bodyText } = await this.fetchGetViaRelayOrDirect(url, {}, 12000);
 
-      if (!res.ok) {
-        return { success: false, error: `HTTP error ${res.status}` };
+      if (status < 200 || status >= 300) {
+        return { success: false, error: `HTTP error ${status}` };
       }
 
-      const data: any = await res.json();
+      const data: any = JSON.parse(bodyText);
       if (data && (data.bizCode === 0 || data.code === 0 || data.data)) {
         const payload = data.data || data;
         const ticket = payload?.ticket || payload?.data?.ticket || payload;
@@ -1513,7 +1514,6 @@ export class SportyBetAPI {
         throw new Error(`Login failed or insufficient session cookie returned by SportyBet (cookieLen=${finalCookieStr.length}, cookies=[${cookieNames}]).`);
       }
 
-      // Persist the verified session cookies immediately after bizCode=10000
       await prisma.user.update({
         where: { id: account.id },
         data: { sessionUpdatedAt: new Date() }
@@ -1534,16 +1534,15 @@ export class SportyBetAPI {
   async checkTicketStatus(sessionToken: string, orderId: string): Promise<{ winningStatus: number; totalWinnings: number; status: string }> {
     try {
       const url = `https://www.sportybet.com/api/ng/orders/order/v2/ticket/detail?orderId=${orderId}`;
-      const headers: Record<string, string> = {
-        'Cookie': sessionToken,
-        'User-Agent': 'Mozilla/5.0',
-        'Accept': 'application/json, text/plain, */*'
-      };
-
-      const res = await this.request(url, { method: 'GET', headers }, undefined, 10000);
-      const rawText = await res.text();
+      const { status: detailStatus, bodyText: rawText } = await this.fetchGetViaRelayOrDirect(
+        url,
+        { Cookie: sessionToken },
+        10000
+      );
       let data: any = {};
-      try { data = JSON.parse(rawText); } catch (e) {}
+      if (detailStatus >= 200 && detailStatus < 300) {
+        try { data = JSON.parse(rawText); } catch (e) {}
+      }
 
       let ticket = data?.data?.ticket || data?.ticket || data?.data;
       if (ticket) {
@@ -1554,10 +1553,15 @@ export class SportyBetAPI {
       }
 
       const listUrl = `https://www.sportybet.com/api/ng/orders/order/v2/ticket/list?pageSize=20&pageNum=1`;
-      const listRes = await this.request(listUrl, { method: 'GET', headers }, undefined, 10000);
-      const listText = await listRes.text();
+      const { status: listStatus, bodyText: listText } = await this.fetchGetViaRelayOrDirect(
+        listUrl,
+        { Cookie: sessionToken },
+        10000
+      );
       let listData: any = {};
-      try { listData = JSON.parse(listText); } catch (e) {}
+      if (listStatus >= 200 && listStatus < 300) {
+        try { listData = JSON.parse(listText); } catch (e) {}
+      }
 
       const tickets = listData?.data?.list || listData?.list || [];
       const found = tickets.find((t: any) => String(t.orderId || t.id) === String(orderId));
