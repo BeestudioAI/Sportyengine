@@ -1547,3 +1547,5 @@ export class SportyBetAPI {
 }
 
 export const sportyApi = new SportyBetAPI();
+
+// Cipher auto-login handshake restored empirical verification
