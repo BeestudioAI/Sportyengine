@@ -570,7 +570,15 @@ export function startBackgroundWorkers(bot: Telegraf) {
       for (const w of wallets) {
         if (!w.encryptedPin) continue;
         try {
-          const freshCookie = await sportyApi.keepSessionAlive(w.encryptedPin);
+          const freshCookie = await sportyApi.keepSessionAlive({
+            id: w.user.id,
+            telegramId: w.user.telegramId,
+            sportyPhone: w.user.sportyPhone || w.sportyPhone,
+            sportyPasswordEnc: w.user.sportyPasswordEnc || w.sportyPasswordEnc,
+            encryptedPin: w.encryptedPin,
+            sessionData: w.sessionData,
+            deviceId: w.user.deviceId || w.deviceId
+          });
           if (freshCookie && freshCookie !== w.encryptedPin) {
             await prisma.wallet.update({
               where: { id: w.id },

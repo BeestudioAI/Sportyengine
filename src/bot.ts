@@ -257,7 +257,25 @@ export function setupBot(): Telegraf {
         }
       });
 
-      await ctx.reply('✅ Auto-login credentials saved securely for \`' + phone + '\`!', Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]));
+      const waitMsg = await ctx.reply('🔐 Saving credentials & activating bot-owned session with SportyBet...');
+      try {
+        await sportyApi.autoLoginSportyBet({ id: user.id, sportyPhone: phone, sportyPasswordEnc: encPassword });
+        await ctx.telegram.editMessageText(
+          ctx.chat.id,
+          waitMsg.message_id,
+          undefined,
+          '✅ Auto-login credentials saved & bot session activated for \`' + phone + '\`! You can continue using SportyBet normally on your phone.',
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      } catch (loginErr: any) {
+        await ctx.telegram.editMessageText(
+          ctx.chat.id,
+          waitMsg.message_id,
+          undefined,
+          '⚠️ Credentials saved securely for \`' + phone + '\`, but auto-login activation encountered an alert: \`' + loginErr.message + '\`. Auto-login will retry automatically when the relay is online.',
+          { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
+        );
+      }
       return renderDashboard(ctx, telegramId, false);
     }
 
@@ -323,7 +341,7 @@ export function setupBot(): Telegraf {
 
       const waitMsg = await ctx.reply("🔐 Testing auto-login with SportyBet servers...");
       try {
-        const freshCookie = await sportyApi.autoLoginSportyBet(phone, rawPassword);
+        const freshCookie = await sportyApi.autoLoginSportyBet({ id: user.id, sportyPhone: phone, sportyPasswordEnc: encPassword });
         await prisma.wallet.updateMany({
           where: { userId: user.id },
           data: { encryptedPin: freshCookie, sessionUpdatedAt: new Date() }

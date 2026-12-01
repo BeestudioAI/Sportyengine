@@ -23,6 +23,7 @@ model User {
   totalBetsPlaced       Int          @default(0)
   sportyPhone           String?
   sportyPasswordEnc     String?
+  deviceId              String?
   sessionUpdatedAt      DateTime?
   createdAt             DateTime     @default(now())
   updatedAt             DateTime     @updatedAt
@@ -44,6 +45,7 @@ model Wallet {
   sessionData       String?  // JSON cookies / tokens
   sportyPhone       String?
   sportyPasswordEnc String?
+  deviceId          String?
   sessionUpdatedAt  DateTime?
   isActive          Boolean  @default(true)
   createdAt    DateTime @default(now())

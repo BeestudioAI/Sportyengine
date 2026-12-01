@@ -416,13 +416,21 @@ export class SportyBetAPI {
   }
 
   private parseSportyOrderResponse(status: number, rawText: string, contextLabel: string): PlaceOrderResult {
+    if (status === 401) {
+      return {
+        success: false,
+        error: 'SportyBet session expired (HTTP 401) — tap Link Credentials (Auto-Login) or Update Session to reconnect.',
+        raw: rawText
+      };
+    }
+
     let data: any = null;
     try { data = JSON.parse(rawText); } catch (e) {}
 
-    if (status === 401 || data?.code === 401 || data?.bizCode === 401) {
+    if (data?.code === 401 || data?.bizCode === 401) {
       return {
         success: false,
-        error: 'SportyBet session expired (HTTP 401) — tap Update Session in the bot menu to paste a fresh cookie.',
+        error: 'SportyBet session expired (HTTP 401) — tap Link Credentials (Auto-Login) or Update Session to reconnect.',
         raw: data || rawText
       };
     }
@@ -1132,9 +1140,8 @@ export class SportyBetAPI {
           dbUser = await prisma.user.findFirst({ where: { sportyPhone: params.phone } });
         }
         if (dbUser && dbUser.sportyPhone && dbUser.sportyPasswordEnc) {
-          const plainPass = decryptPassword(dbUser.sportyPasswordEnc);
-          console.log(`[SportyBetAPI] HTTP 401 detected for user ${dbUser.telegramId}. Attempting automatic re-login...`);
-          const freshCookie = await this.autoLoginSportyBet(dbUser.sportyPhone, plainPass);
+          console.log('[SportyBetAPI] HTTP 401 detected — running autoLoginSportyBet...');
+          const freshCookie = await this.autoLoginSportyBet(dbUser);
           if (freshCookie) {
             await prisma.wallet.updateMany({
               where: { userId: dbUser.id },
@@ -1158,28 +1165,70 @@ export class SportyBetAPI {
 
 
 
-  async keepSessionAlive(sessionToken: string): Promise<string> {
+  private generateDeviceId(): string {
+    return crypto.randomBytes(12).toString('hex');
+  }
+
+  async keepSessionAlive(account: { id: string; telegramId?: string; sportyPhone?: string | null; sportyPasswordEnc?: string | null; encryptedPin?: string | null; sessionData?: string | null; deviceId?: string | null }): Promise<string> {
+    const sessionCookie = account.encryptedPin || account.sessionData;
+    if (!sessionCookie) return '';
+
     try {
       const url = `https://www.sportybet.com/api/ng/pocket/v1/wallet/accountInfo`;
       const headers: Record<string, string> = {
-        'Cookie': sessionToken,
+        'Cookie': sessionCookie,
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'application/json, text/plain, */*'
       };
       const res = await this.request(url, { method: 'GET', headers }, null, 10000);
-      const setCookieHeader = res.headers.get('set-cookie');
-      if (setCookieHeader) {
-        // Extract updated cookie or combine
-        return setCookieHeader + '; ' + sessionToken;
+      
+      if (res.status === 401) {
+        if (account.sportyPhone && account.sportyPasswordEnc) {
+          console.log(`[SportyBetAPI] keepSessionAlive received HTTP 401 for ${account.sportyPhone}. Triggering background auto-login...`);
+          return await this.autoLoginSportyBet(account);
+        }
       }
-      return sessionToken;
-    } catch (e) {
-      return sessionToken;
+
+      const setCookies = (res.headers as any).getSetCookie?.() || [];
+      const singleCookie = res.headers.get('set-cookie');
+      if (singleCookie && !setCookies.includes(singleCookie)) setCookies.push(singleCookie);
+
+      if (setCookies.length > 0) {
+        const combined = setCookies.map((c: string) => c.split(';')[0]).join('; ');
+        const updatedCookie = combined + '; ' + sessionCookie;
+        await prisma.wallet.updateMany({
+          where: { userId: account.id },
+          data: { encryptedPin: updatedCookie, sessionUpdatedAt: new Date() }
+        });
+        return updatedCookie;
+      }
+      return sessionCookie;
+    } catch (e: any) {
+      if (e.message?.includes('401') && account.sportyPhone && account.sportyPasswordEnc) {
+        try {
+          return await this.autoLoginSportyBet(account);
+        } catch (autoErr) {}
+      }
+      return sessionCookie;
     }
   }
 
-  async autoLoginSportyBet(phone: string, passwordPlain: string): Promise<string> {
+  async autoLoginSportyBet(account: { id: string; sportyPhone?: string | null; sportyPasswordEnc?: string | null; deviceId?: string | null }): Promise<string> {
+    if (!account.sportyPhone || !account.sportyPasswordEnc) {
+      throw new Error('No saved SportyBet phone or password credentials for auto-login.');
+    }
+
     try {
+      const plainPass = decryptPassword(account.sportyPasswordEnc);
+      let devId = account.deviceId;
+      if (!devId) {
+        devId = this.generateDeviceId();
+        await prisma.user.update({
+          where: { id: account.id },
+          data: { deviceId: devId }
+        }).catch(() => {});
+      }
+
       const cookieHeader = '';
       const userAgentHeader = 'Mozilla/5.0';
       const cipherSession = await getSportyCipherSession(cookieHeader, userAgentHeader, async (cUrl: string, cHeaders: Record<string, string>, cBody: string) => {
@@ -1189,8 +1238,13 @@ export class SportyBetAPI {
       if (!cipherSession) throw new Error('Failed to obtain cipher session for auto-login');
 
       const url = `https://www.sportybet.com/api/ng/patron/account/login`;
-      const body = { username: phone, password: passwordPlain };
-      const encryptedBody = encryptSportyPayload(JSON.stringify(body), cipherSession.aesKey);
+      const loginPayload = {
+        username: account.sportyPhone,
+        password: plainPass,
+        deviceId: devId,
+        deviceCh: 'wap'
+      };
+      const encryptedBody = encryptSportyPayload(JSON.stringify(loginPayload), cipherSession.aesKey);
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json;charset=UTF-8',
@@ -1212,15 +1266,36 @@ export class SportyBetAPI {
         try { data = JSON.parse(rawText); } catch (err) {}
       }
 
-      if (data && (data.code === 401 || data.bizCode === 401 || data.message?.includes('SMS') || data.message?.includes('OTP'))) {
+      if (res.status === 401 || data?.code === 401 || data?.bizCode === 401 || data?.message?.includes('SMS') || data?.message?.includes('OTP')) {
         throw new Error('SMS OTP verification required by SportyBet. Please update session cookie manually via bot menu.');
       }
 
-      const setCookie = res.headers.get('set-cookie');
-      if (!setCookie) {
+      const setCookies = (res.headers as any).getSetCookie?.() || [];
+      const singleCookie = res.headers.get('set-cookie');
+      if (singleCookie && !setCookies.includes(singleCookie)) setCookies.push(singleCookie);
+
+      const bodyToken = data?.token || data?.accessToken || data?.sessionToken;
+      let cookieStr = setCookies.map((c: string) => c.split(';')[0]).join('; ');
+      if (bodyToken && !cookieStr.includes('Token=')) {
+        cookieStr += `; Token=${bodyToken}`;
+      }
+
+      if (!cookieStr) {
         throw new Error('Login failed or no session cookie returned by SportyBet.');
       }
-      return setCookie;
+
+      await prisma.user.update({
+        where: { id: account.id },
+        data: { sessionUpdatedAt: new Date() }
+      }).catch(() => {});
+
+      await prisma.wallet.updateMany({
+        where: { userId: account.id },
+        data: { encryptedPin: cookieStr, sessionUpdatedAt: new Date() }
+      }).catch(() => {});
+
+      console.log(`[SportyBetAPI] Auto-login succeeded for ${account.sportyPhone} (cookieLen=${cookieStr.length})`);
+      return cookieStr;
     } catch (err: any) {
       throw new Error('Auto-login failed: ' + err.message);
     }
