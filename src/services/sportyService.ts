@@ -868,11 +868,11 @@ export class SportyBetAPI {
       bizType: 1,
       subBizType,
       orderType,
-      oddsChangeType: 1,
+      oddsChangeType: 2,
       ticket: {
         selections: mappedSelections,
         bets,
-        oddsChangeType: 1
+        oddsChangeType: 2
       },
       actualPayAmount: totalStake,
       paymentType: 0
@@ -1018,8 +1018,9 @@ export class SportyBetAPI {
 
         for (const sel of body.ticket.selections) {
           const selEvId = String(sel.eventId || sel.matchId || '');
-          const selMarketId = String(sel.marketId || sel.market?.id || '');
-          const selOutcomeId = String(sel.outcomeId || sel.id || '');
+          const idParts = String(sel.id || '').split('/');
+          const selMarketId = String(sel.marketId || sel.market?.id || idParts[2] || '');
+          const selOutcomeId = String(sel.outcomeId || (idParts[3] ? idParts[3].split('?')[0] : '') || '');
 
           const fc = fcOutcomes.find((f: any) => String(f.eventId || f.matchId || '') === selEvId);
           if (!fc) {
@@ -1039,7 +1040,7 @@ export class SportyBetAPI {
           for (const m of fcMarkets) {
             const mId = String(m.marketId || m.id || '');
             const mStatus = m.status;
-            if (mStatus !== undefined && Number(mStatus) !== 0 && (mId === selMarketId || !selMarketId)) {
+            if (mStatus !== undefined && Number(mStatus) !== 0 && (!selMarketId || mId === selMarketId)) {
               marketSuspended = true;
             }
 
@@ -1050,28 +1051,13 @@ export class SportyBetAPI {
               const isActive = o.isActive;
               const isInactive = isActive === 0 || isActive === false;
 
-              const matchesMarket = !selMarketId || mId === selMarketId || mId === '';
-              const matchesOutcome = !selOutcomeId || oId === selOutcomeId || selOutcomeId.includes(oId) || oId.includes(selOutcomeId);
+              const matchesMarket = !selMarketId || mId === selMarketId;
+              const matchesOutcome = oId === selOutcomeId;
 
               if (matchesMarket && matchesOutcome && oOdds > 1.0 && !isInactive) {
                 updatedOdd = oOdds;
                 if (o.probability !== undefined) updatedProb = o.probability;
               }
-            }
-          }
-
-          if (updatedOdd <= 1.0) {
-            for (const m of fcMarkets) {
-              const mOutcomes = m.outcomes || m.outcomeList || [];
-              for (const o of mOutcomes) {
-                const oOdds = Number(o.odds || o.displayOdds || o.price || o.decimalOdds || 1.0);
-                if (oOdds > 1.0 && (!o.isActive || o.isActive !== 0)) {
-                  updatedOdd = oOdds;
-                  if (o.probability !== undefined) updatedProb = o.probability;
-                  break;
-                }
-              }
-              if (updatedOdd > 1.0) break;
             }
           }
 
