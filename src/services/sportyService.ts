@@ -253,12 +253,39 @@ export class SportyBetAPI {
   private activeWorkingProxy: { uri: string; dispatcher: any; timestamp: number } | null = null;
   private activeProxyTtlMs = 5 * 60 * 1000;
 
+
+  private getProxyDispatchersForKey(stickyKey?: string): any[] {
+    if (this.proxyDispatchers.length === 0) return [];
+    if (!stickyKey) return this.proxyDispatchers;
+    
+    // Hash stickyKey into an integer index
+    let hash = 0;
+    for (let i = 0; i < stickyKey.length; i++) {
+      hash = ((hash << 5) - hash) + stickyKey.charCodeAt(i);
+      hash |= 0;
+    }
+    const startIndex = Math.abs(hash) % this.proxyDispatchers.length;
+    const ordered = [
+      ...this.proxyDispatchers.slice(startIndex),
+      ...this.proxyDispatchers.slice(0, startIndex)
+    ];
+    return ordered;
+  }
+
   constructor() {
     cipherSessionCache.clear();
     const rawProxyEnv = process.env.SPORTY_PROXY_URL;
     if (rawProxyEnv && rawProxyEnv.trim().length > 0) {
       this.proxyUrlStrs = rawProxyEnv.split(',').map((s: string) => s.trim()).filter(Boolean);
-      for (const pUrl of this.proxyUrlStrs) {
+      for (let pUrl of this.proxyUrlStrs) {
+        const parts = pUrl.split(":");
+        if (parts.length === 4 && !pUrl.includes("://")) {
+          const [host, port, user, pass] = parts;
+          pUrl = `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+        } else if (parts.length === 2 && !pUrl.includes("://")) {
+          const [host, port] = parts;
+          pUrl = `http://${host}:${port}`;
+        }
         const dispatcher = this.createDispatcher(pUrl);
         if (dispatcher) {
           this.proxyDispatchers.push(dispatcher);
@@ -266,7 +293,7 @@ export class SportyBetAPI {
       }
       console.log(`[SportyBetAPI] Proxy routing enabled with ${this.proxyDispatchers.length} configured proxy endpoint(s).`);
     } else {
-      console.log(`[SportyBetAPI] Proxy routing: No SPORTY_PROXY_URL configured. Will use free Nigeria proxy pool.`);
+      console.log(`[SportyBetAPI] Proxy routing: No SPORTY_PROXY_URL configured.`);
     }
   }
 
@@ -426,32 +453,53 @@ export class SportyBetAPI {
     }
   }
 
-  private async request(url: string, options: any = {}, customDispatcher?: any, timeoutMs = 15000): Promise<any> {
-    const fetchOptions: any = { ...options };
-    if (customDispatcher !== undefined && customDispatcher !== null) {
-      fetchOptions.dispatcher = customDispatcher;
+    private async request(url: string, options: any = {}, customDispatcher?: any, timeoutMs = 20000, stickyKey?: string): Promise<any> {
+    const dispatchers = customDispatcher !== undefined ? [customDispatcher] : this.getProxyDispatchersForKey(stickyKey);
+    const maxAttempts = dispatchers.length > 0 ? Math.min(dispatchers.length, 2) : 1;
+    
+    let lastErr: any;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const fetchOptions: any = { ...options };
+      if (dispatchers.length > 0) {
+        fetchOptions.dispatcher = dispatchers[attempt % dispatchers.length];
+      }
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      fetchOptions.signal = controller.signal;
+
+      try {
+        const res = await undiciFetch(url, fetchOptions);
+        clearTimeout(timeoutId);
+        return res;
+      } catch (err: any) {
+        clearTimeout(timeoutId);
+        lastErr = err;
+        if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+          const timeoutErr: any = new Error(`Request timed out after ${timeoutMs}ms`);
+          timeoutErr.code = 'UND_ERR_CONNECT_TIMEOUT';
+          lastErr = timeoutErr;
+        }
+        // Try next proxy if available
+      }
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    fetchOptions.signal = controller.signal;
-
+    // If all proxy attempts failed, try direct unproxied as final fallback if configured
     try {
+      const fetchOptions: any = { ...options };
+      delete fetchOptions.dispatcher;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      fetchOptions.signal = controller.signal;
       const res = await undiciFetch(url, fetchOptions);
       clearTimeout(timeoutId);
       return res;
-    } catch (err: any) {
-      clearTimeout(timeoutId);
-      if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
-        const timeoutErr: any = new Error(`Request timed out after ${timeoutMs}ms`);
-        timeoutErr.code = 'UND_ERR_CONNECT_TIMEOUT';
-        throw timeoutErr;
-      }
-      throw err;
+    } catch (directErr) {
+      throw lastErr || directErr;
     }
   }
 
-  private async fetchGetViaRelayOrDirect(
+    private async fetchGetViaRelayOrDirect(
     targetUrl: string,
     extraHeaders: Record<string, string> = {},
     timeoutMs = 12000
