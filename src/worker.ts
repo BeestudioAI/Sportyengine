@@ -378,7 +378,9 @@ export async function pollXHandles() {
             'Accept': 'application/json',
             'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
             'X-Retain-Images': 'all',
-            'X-With-Images-Summary': 'true'
+            'X-With-Images-Summary': 'true',
+            'X-No-Cache': 'true',
+            'X-Cache-Tolerance': '0'
           };
           if (jinaApiKey) {
             headers['Authorization'] = `Bearer ${jinaApiKey}`;
@@ -553,9 +555,15 @@ export async function pollXHandles() {
             }
           }
 
-          const handleUsers = eligibleSubs.filter(s => s.xHandle === handle).map(s => s.user);
+          const normalizedHandle = handle.toLowerCase().replace(/^@+/, '').trim();
+          const handleSubs = eligibleSubs.filter(s => s.xHandle.toLowerCase().replace(/^@+/, '').trim() === normalizedHandle);
+          const handleUsers = handleSubs.map(s => s.user);
 
           for (const code of foundCodes) {
+            console.log(`[X-Poller] Code ${code} from @${handle} matched ${handleUsers.length} active subscriber(s)`);
+            if (handleUsers.length === 0) {
+              console.log(`[X-Poller] No active subscribers found for handle @${handle} (normalized: ${normalizedHandle}). Eligible handles in memory: ${eligibleSubs.map(s => s.xHandle).join(', ')}`);
+            }
             for (const u of handleUsers) {
               const globalDedupKey = `seen:code:${code}`;
               const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
