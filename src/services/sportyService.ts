@@ -527,9 +527,12 @@ export class SportyBetAPI {
     console.log(`[SportyBetAPI] placeOrder response [${contextLabel}]: status=${status}, bizCode=${bizCode ?? 'none'}, message=${data?.message ?? 'none'}, innerMsg=${data?.innerMsg ?? 'none'}, raw=${rawText.slice(0, 800)}`);
 
     if (String(bizCode) === '4300' || bizCode === 4300) {
+      const innerMsg = data?.innerMsg || data?.message || data?.msg || data?.data?.reason || data?.error;
+      const detail = innerMsg || 'Risk limit or restricted market combination';
+      const innerMsgPrefix = (data?.innerMsg && data?.message && data?.innerMsg !== data?.message) ? ` (${data.message})` : '';
       return {
         success: false,
-        error: 'SportyBet rejected this slip combination (risk limit or restricted market combination) [BizCode: 4300]',
+        error: `${detail}${innerMsgPrefix} [BizCode: 4300]`,
         raw: data || rawText
       };
     }
@@ -1007,7 +1010,7 @@ export class SportyBetAPI {
       const bizCode = rawData?.bizCode ?? rawData?.code;
       const fcOutcomes = rawData?.fcOutcomes || rawData?.data?.fcOutcomes;
 
-      if ((bizCode === 4510 || bizCode === '4510') && Array.isArray(fcOutcomes) && fcOutcomes.length > 0 && retryCount < maxRetries) {
+      if ((bizCode === 4510 || bizCode === '4510' || bizCode === 4300 || bizCode === '4300') && Array.isArray(fcOutcomes) && fcOutcomes.length > 0 && retryCount < maxRetries) {
         console.log('[SportyBetAPI] 4510 fcOutcomes raw:', JSON.stringify(fcOutcomes).slice(0, 800));
 
         const validSelections: any[] = [];
