@@ -192,9 +192,10 @@ export function setupWorker(bot: Telegraf) {
           }
         } catch (err: any) {
           console.error(`[Worker] Error processing bet for user ${user.telegramId}:`, err.message);
-        } finally {
-          await redis.del(userLockKey);
         }
+      }
+      } finally {
+        await redis.del(userLockKey);
       }
     },
     { connection: redis, concurrency: 15 }
