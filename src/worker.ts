@@ -28,18 +28,34 @@ export function setupWorker(bot: Telegraf) {
       }
 
       try {
-        const whereClause: any = { xHandle, isActive: true };
+        let subscriptions: any[] = [];
         if (userId) {
-          whereClause.userId = userId;
+          const subRecord = await prisma.subscription.findFirst({
+            where: { userId, isActive: true },
+            include: { user: { include: { wallets: true } } }
+          });
+          if (subRecord) {
+            const normalizedSubHandle = subRecord.xHandle.replace(/^@+/, '').trim().toLowerCase();
+            const normalizedTargetHandle = xHandle.replace(/^@+/, '').trim().toLowerCase();
+            if (normalizedSubHandle === normalizedTargetHandle) {
+              subscriptions = [subRecord];
+            } else {
+              console.log(`[Worker] Subscription handle mismatch for user ${userId}: db=${subRecord.xHandle} vs target=${xHandle}`);
+            }
+          }
         }
 
-        const subscriptions = await prisma.subscription.findMany({
-          where: whereClause,
-          include: { user: { include: { wallets: true } } }
-        });
+        if (subscriptions.length === 0) {
+          const allActiveSubs = await prisma.subscription.findMany({
+            where: { isActive: true },
+            include: { user: { include: { wallets: true } } }
+          });
+          const normalizedTarget = xHandle.replace(/^@+/, '').trim().toLowerCase();
+          subscriptions = allActiveSubs.filter(s => s.xHandle.replace(/^@+/, '').trim().toLowerCase() === normalizedTarget);
+        }
 
         if (subscriptions.length === 0) {
-          console.log(`[Worker] No active subscribers found for @${xHandle}`);
+          console.log(`[Worker] No active subscribers found for @${xHandle} (userId=${userId || 'none'})`);
           return;
         }
 
