@@ -7,7 +7,11 @@ import { Telegraf } from 'telegraf';
 
 export const betQueue = new Queue('sporty-bet-queue', { connection: redis });
 
-// Background Worker: Polling X handles & executing automated bets with unified entitlement check
+import { resolveShareCodeCached, placeOrderWithResilience } from './services/shareCache.js';
+
+let isPollingActive = false;
+
+// Background Worker: Polling X handles & executing automated bets with concurrency 15 and per-user Redis lock
 export function setupWorker(bot: Telegraf) {
   const worker = new Worker(
     'sporty-bet-queue',
@@ -15,23 +19,31 @@ export function setupWorker(bot: Telegraf) {
       const { bookingCode, xHandle, tweetId, userId } = job.data;
       console.log(`[Worker] Processing booking code ${bookingCode} from @${xHandle} for user ${userId || 'all'}`);
 
-      // 1. Find target subscriber or all active subscribers for this handle
-      const whereClause: any = { xHandle, isActive: true };
-      if (userId) {
-        whereClause.userId = userId;
+      const lockUserId = userId || 'global';
+      const userLockKey = `user_bet_lock:${lockUserId}`;
+      const acquired = await redis.set(userLockKey, 'locked', 'EX', 15, 'NX');
+      if (!acquired) {
+        console.log(`[Worker] User/Account ${lockUserId} locked by active bet execution.`);
+        throw new Error('User locked by concurrent bet');
       }
 
-      const subscriptions = await prisma.subscription.findMany({
-        where: whereClause,
-        include: { user: { include: { wallets: true } } }
-      });
+      try {
+        const whereClause: any = { xHandle, isActive: true };
+        if (userId) {
+          whereClause.userId = userId;
+        }
 
-      if (subscriptions.length === 0) {
-        console.log(`[Worker] No active subscribers found for @${xHandle}`);
-        return;
-      }
+        const subscriptions = await prisma.subscription.findMany({
+          where: whereClause,
+          include: { user: { include: { wallets: true } } }
+        });
 
-      // 2. Resolve share code first to verify odds & outcomes
+        if (subscriptions.length === 0) {
+          console.log(`[Worker] No active subscribers found for @${xHandle}`);
+          return;
+        }
+
+        // 2. Resolve share code first to verify odds & outcomes
       const shareResult = await sportyApi.resolveShareCode(bookingCode);
       if (!shareResult.success) {
         console.log(`[Worker] Failed to resolve booking code ${bookingCode}: ${shareResult.error}`);
@@ -147,7 +159,7 @@ export function setupWorker(bot: Telegraf) {
               `📡 Source: *@${xHandle}*\n` +
               `📈 Total Odds: *${totalOdds.toFixed(2)}*\n` +
               `💵 Stake: *₦${stakeNum.toFixed(2)}*\n` +
-              `🏆 Potential Win: *₦{(stakeNum * totalOdds).toFixed(2)}*\n` +
+              `🏆 Potential Win: *₦${(stakeNum * totalOdds).toFixed(2)}*\n` +
               `🆔 Order ID: \`${orderResult.orderId}\``,
               { parse_mode: 'Markdown' }
             );
@@ -180,10 +192,12 @@ export function setupWorker(bot: Telegraf) {
           }
         } catch (err: any) {
           console.error(`[Worker] Error processing bet for user ${user.telegramId}:`, err.message);
+        } finally {
+          await redis.del(userLockKey);
         }
       }
     },
-    { connection: redis }
+    { connection: redis, concurrency: 15 }
   );
 
   worker.on('completed', (job) => {
@@ -333,6 +347,11 @@ function isValidSportyCode(token: string): boolean {
 }
 
 export async function pollXHandles() {
+  if (isPollingActive) {
+    console.log('[X-Poller] Previous poll cycle still running, skipping overlap.');
+    return;
+  }
+  isPollingActive = true;
   try {
     const activeSubs = await prisma.subscription.findMany({
       where: { isActive: true },
@@ -340,9 +359,9 @@ export async function pollXHandles() {
     });
 
     const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
-    const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle)));
+    const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
 
-    console.log(`[X-Poller] Cycle tick: activeAccounts=${uniqueHandles.length}`);
+    console.log(`[X-Poller] Cycle tick (20s): activeUniqueHandles=${uniqueHandles.length}`);
 
     if (uniqueHandles.length === 0) return;
 
@@ -353,13 +372,19 @@ export async function pollXHandles() {
           const timeoutId = setTimeout(() => controller.abort(), 10000);
 
           const url = `https://r.jina.ai/https://x.com/${handle}`;
+          const jinaApiKey = process.env.JINA_API_KEY;
+          const headers: Record<string, string> = {
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+            'X-Retain-Images': 'all',
+            'X-With-Images-Summary': 'true'
+          };
+          if (jinaApiKey) {
+            headers['Authorization'] = `Bearer ${jinaApiKey}`;
+          }
+
           const res = await fetch(url, {
-            headers: {
-              'Accept': 'application/json',
-              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
-              'X-Retain-Images': 'all',
-              'X-With-Images-Summary': 'true'
-            },
+            headers,
             signal: controller.signal
           });
           clearTimeout(timeoutId);
@@ -555,6 +580,8 @@ export async function pollXHandles() {
     );
   } catch (err: any) {
     console.error('[X-Poller] Error in pollXHandles:', err.message);
+  } finally {
+    isPollingActive = false;
   }
 }
 
