@@ -353,11 +353,14 @@ function isExcludedPost(text: string): boolean {
   return lower.includes('bet9ja') || lower.includes('#bet9jacode') || lower.includes('stake.com');
 }
 
-function isValidSportyCode(token: string): boolean {
+function isValidSportyCode(token: string, isOcr: boolean = false): boolean {
   if (!/^[A-Z0-9]{6}$/.test(token)) return false;
-  const hasLetter = /[A-Z]/.test(token);
-  const hasDigit = /[0-9]/.test(token);
-  if (!hasLetter || !hasDigit) return false;
+  if (token === 'NONE' || token === 'NULL') return false;
+  if (!isOcr) {
+    const hasLetter = /[A-Z]/.test(token);
+    const hasDigit = /[0-9]/.test(token);
+    if (!hasLetter || !hasDigit) return false;
+  }
   const commonWords = ['SUNDAY', 'MONDAY', 'BETWAY', 'BET9JA', 'PREMIER', 'TELEGRAM', 'WINNER', 'FOOTBALL'];
   if (commonWords.includes(token)) return false;
   return true;
@@ -566,7 +569,7 @@ export async function pollXHandles() {
             const cleanedOcr = ocrResult.replace(/[^A-Z0-9]/g, '').trim().toUpperCase();
             console.log(`[X-Poller] OCR image ${imgUrl} via ${usedModel} -> result=${cleanedOcr}`);
 
-            if (isValidSportyCode(cleanedOcr)) {
+            if (isValidSportyCode(cleanedOcr, true)) {
               foundCodes.add(cleanedOcr);
             }
           }
@@ -591,6 +594,8 @@ export async function pollXHandles() {
                   userId: u.id
                 });
                 console.log(`[Poller] Found new booking code ${code} from @${handle}. Enqueued for user ${u.telegramId}.`);
+              } else {
+                console.log(`[X-Poller] Skipping ${code} for @${handle}: already processed (seen in Redis)`);
               }
             }
           }
