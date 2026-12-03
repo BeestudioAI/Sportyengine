@@ -336,7 +336,7 @@ export function setupBot(): Telegraf {
           ctx.chat.id,
           waitMsg.message_id,
           undefined,
-          '⚠️ Credentials saved securely for \`' + phone + '\`, but auto-login activation encountered an alert: \`' + loginErr.message + '\`. Auto-login will retry automatically when the relay is online.',
+          '⚠️ Credentials saved securely for \`' + phone + '\`, but auto-login activation encountered an alert: \`' + loginErr.message + '\`. Auto-login will retry automatically on the next cycle.',
           { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[Markup.button.callback('🏠 Main Menu', 'cb:menu')]]) }
         );
       }
