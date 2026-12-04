@@ -141,6 +141,7 @@ export function setupBot(): Telegraf {
       [Markup.button.callback('📡 Handles', 'cb:handles'), Markup.button.callback('➕ Follow Handle', 'cb:follow')],
       [Markup.button.callback('📱 Link Phone', 'cb:wallet'), Markup.button.callback('🔑 Update Session', 'cb:session')],
       [Markup.button.callback('🔐 Link Credentials (Auto-Login)', 'link_credentials')],
+      ...(user.sportyPhone || (wallet && (wallet.phone || wallet.encryptedPin)) ? [[Markup.button.callback('🚪 Logout Account', 'logout_sporty_prompt')]] : []),
       [Markup.button.callback('🧪 Test Code', 'cb:testbet'), Markup.button.callback('❓ Help & Guide', 'cb:help')],
       [Markup.button.callback('🔄 Refresh Status', 'cb:refresh')]
     ];
@@ -589,6 +590,77 @@ export function setupBot(): Telegraf {
 
     await redis.del(stateKey);
     return next();
+  });
+
+  bot.action('logout_sporty_prompt', async (ctx) => {
+    try {
+      await ctx.answerCbQuery();
+    } catch (e) {}
+
+    const telegramId = ctx.from.id.toString();
+    const user = await prisma.user.findUnique({
+      where: { telegramId },
+      include: { wallets: true }
+    });
+    if (!user) {
+      return ctx.editMessageText('❌ Please start the bot first with /start').catch(() => {});
+    }
+
+    const linkedPhone = user.sportyPhone || user.wallets[0]?.phone || 'Linked Account';
+
+    return ctx.editMessageText(
+      '🚪 *Logout SportyBet Account*\n\nAre you sure you want to log out and unlink your SportyBet account (`' + linkedPhone + '`)?\n\n_Auto-betting will pause until you link an account again._',
+      {
+        parse_mode: 'Markdown',
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('✅ Yes, Logout & Unlink', 'logout_sporty_confirm')],
+          [Markup.button.callback('❌ Cancel', 'cb:menu')]
+        ])
+      }
+    ).catch(() => {});
+  });
+
+  bot.action('logout_sporty_confirm', async (ctx) => {
+    try {
+      await ctx.answerCbQuery();
+    } catch (e) {}
+
+    const telegramId = ctx.from.id.toString();
+    const user = await prisma.user.findUnique({ where: { telegramId } });
+    if (!user) {
+      return ctx.editMessageText('❌ Please start the bot first with /start').catch(() => {});
+    }
+
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: user.id },
+        data: {
+          sportyPhone: null,
+          sportyPasswordEnc: null,
+          deviceId: null,
+          sessionUpdatedAt: null
+        }
+      }),
+      prisma.wallet.updateMany({
+        where: { userId: user.id },
+        data: {
+          encryptedPin: null,
+          sessionData: null,
+          sportyPhone: null,
+          sportyPasswordEnc: null,
+          deviceId: null,
+          sessionUpdatedAt: null,
+          phone: null
+        }
+      })
+    ]);
+
+    await ctx.reply(
+      '✅ SportyBet account logged out and unlinked. Auto-betting is now paused.',
+      { parse_mode: 'Markdown' }
+    ).catch(() => {});
+
+    return renderDashboard(ctx, telegramId, false);
   });
 
   // Link credentials action (auto-login flow)

@@ -381,7 +381,7 @@ export async function pollXHandles() {
     const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
     const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
 
-    console.log(`[X-Poller] Cycle tick (20s): activeUniqueHandles=${uniqueHandles.length}`);
+    console.log(`[X-Poller] Cycle tick (45s): activeUniqueHandles=${uniqueHandles.length}`);
 
     if (uniqueHandles.length === 0) return;
 
@@ -393,28 +393,46 @@ export async function pollXHandles() {
 
           let content = '';
           let res: Response | null = null;
+          let items: Array<{ title: string; description: string; link: string; pubDate: string; mediaUrl?: string }> = [];
 
-          const syndicationUrl = `https://syndication.twitter.com/srv/timeline-profile/screen-name/${encodeURIComponent(handle)}`;
-          try {
-            const syndRes = await fetch(syndicationUrl, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
-                'Accept': 'application/json, text/plain, */*'
-              },
-              signal: controller.signal
-            });
-            if (syndRes.ok) {
-              const syndData = await syndRes.json() as any;
-              if (syndData && syndData.tweets) {
-                const tweetTexts = Object.values(syndData.tweets).map((t: any) => t.text || '').join('\n');
-                content = tweetTexts;
+          const rssMirrors = [
+            `https://xcancel.com/${encodeURIComponent(handle)}/rss`,
+            `https://nitter.poast.org/${encodeURIComponent(handle)}/rss`,
+            `https://nitter.privacyredirect.com/${encodeURIComponent(handle)}/rss`
+          ];
+
+          for (const rssUrl of rssMirrors) {
+            try {
+              const rssRes = await fetch(rssUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X)' },
+                signal: controller.signal
+              });
+              if (rssRes.ok) {
+                const rssXml = await rssRes.text();
+                const itemRegex = /<item>([\s\S]*?)<\/item>/g;
+                let match;
+                while ((match = itemRegex.exec(rssXml)) !== null) {
+                  const itemHtml = match[1];
+                  const titleMatch = itemHtml.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+                  const descMatch = itemHtml.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/);
+                  const mediaMatch = itemHtml.match(/<enclosure[^>]+url="([^"]+)"/i) || itemHtml.match(/<img[^>]+src="([^"]+)"/i);
+
+                  const title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : '';
+                  const desc = descMatch ? descMatch[1].replace(/<[^>]+>/g, '').trim() : '';
+                  const mediaUrl = mediaMatch ? mediaMatch[1] : undefined;
+
+                  items.push({ title, description: desc, link: '', pubDate: '', mediaUrl });
+                }
+                if (items.length > 0) {
+                  content = items.map(i => i.title + '\n' + i.description).join('\n');
+                  break;
+                }
               }
-            }
-          } catch {}
+            } catch {}
+          }
 
           if (!content) {
             const jinaUrl = `https://r.jina.ai/https://x.com/${handle}`;
-            const jinaApiKey = process.env.JINA_API_KEY;
             const headers: Record<string, string> = {
               'Accept': 'application/json',
               'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
@@ -423,19 +441,32 @@ export async function pollXHandles() {
               'X-No-Cache': 'true',
               'X-Cache-Tolerance': '0'
             };
-            if (jinaApiKey) {
-              headers['Authorization'] = `Bearer ${jinaApiKey}`;
-            }
 
             try {
               res = await fetch(jinaUrl, { headers, signal: controller.signal });
-              if ((res.status === 402 || res.status === 429) && jinaApiKey) {
-                delete headers['Authorization'];
-                res = await fetch(jinaUrl, { headers, signal: controller.signal });
-              }
               if (res && res.ok) {
                 const data = await res.json() as any;
                 content = data?.data?.content || '';
+              }
+            } catch {}
+          }
+
+          if (!content) {
+            const syndicationUrl = `https://syndication.twitter.com/srv/timeline-profile/screen-name/${encodeURIComponent(handle)}`;
+            try {
+              const syndRes = await fetch(syndicationUrl, {
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+                  'Accept': 'application/json, text/plain, */*'
+                },
+                signal: controller.signal
+              });
+              if (syndRes.ok) {
+                const syndData = await syndRes.json() as any;
+                if (syndData && syndData.tweets) {
+                  const tweetTexts = Object.values(syndData.tweets).map((t: any) => t.text || '').join('\n');
+                  content = tweetTexts;
+                }
               }
             } catch {}
           }
@@ -446,11 +477,17 @@ export async function pollXHandles() {
           const lines = content.split('\n');
           for (const line of lines) {
             const trimmed = line.trim();
+            const cleanedStandalone = trimmed.replace(/[^A-Z0-9]/g, '').toUpperCase();
+            if (/^[A-Z0-9]{6}$/.test(cleanedStandalone) && isValidSportyCode(cleanedStandalone, true)) {
+              textCodes.push(cleanedStandalone);
+              foundCodes.add(cleanedStandalone);
+            }
+
             if (trimmed.length > 10 && !isExcludedPost(trimmed)) {
               const matches = trimmed.match(/\b[A-Z0-9]{6}\b/g) || [];
               for (const m of matches) {
                 const code = m.toUpperCase();
-                if (isValidSportyCode(code)) {
+                if (isValidSportyCode(code, false)) {
                   textCodes.push(code);
                   foundCodes.add(code);
                 }
@@ -460,7 +497,9 @@ export async function pollXHandles() {
 
           const imageRegex = /https:\/\/pbs\.twimg\.com\/media\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&.-]+)?/g;
           const rawImageUrls = (content.match(imageRegex) || []) as string[];
-          const imageUrls = Array.from(new Set(rawImageUrls.map(rawUrl => {
+          const rssMediaUrls = items.map(i => i.mediaUrl).filter(Boolean) as string[];
+          const allRawImages = [...rawImageUrls, ...rssMediaUrls];
+          const imageUrls = Array.from(new Set(allRawImages.map(rawUrl => {
             return rawUrl.replace(/&amp;/g, '&').replace(/[)\]"']+$/, '');
           })));
 

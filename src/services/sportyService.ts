@@ -356,14 +356,9 @@ export class SportyBetAPI {
   private getOrderedDispatchers(stickyKey?: string): Array<{ label: string; dispatcher: any }> {
     const total = this.proxyDispatchers.length;
     if (total === 0) return [];
-    let startIdx = 0;
-    if (stickyKey) {
-      const hash = crypto.createHash('sha256').update(stickyKey).digest();
-      startIdx = hash.readUInt32BE(0) % total;
-    } else {
-      startIdx = this.roundRobinIdx % total;
-      this.roundRobinIdx = (this.roundRobinIdx + 1) % total;
-    }
+    const startKey = stickyKey || 'default';
+    const hash = crypto.createHash('sha256').update(String(startKey)).digest();
+    const startIdx = hash.readUInt32BE(0) % total;
 
     const ordered: Array<{ label: string; dispatcher: any }> = [];
     const idx = startIdx % total;
@@ -1217,10 +1212,22 @@ export class SportyBetAPI {
     const stickyKey = account.id || account.sportyPhone;
 
     try {
+      const userRecord = await prisma.user.findUnique({
+        where: { id: account.id },
+        include: { wallets: true }
+      });
+      const walletRecord = userRecord?.wallets?.[0];
+      const recentPin = walletRecord?.encryptedPin || '';
+      const sessionUpdated = userRecord?.sessionUpdatedAt || walletRecord?.sessionUpdatedAt;
+
+      if (recentPin.length >= 30 && sessionUpdated && (Date.now() - new Date(sessionUpdated).getTime() < 15 * 60 * 1000)) {
+        return recentPin;
+      }
+
       const plainPass = decryptPassword(account.sportyPasswordEnc);
       let devId = account.deviceId;
       if (!devId) {
-        devId = this.generateDeviceId();
+        devId = crypto.createHash('sha256').update('sporty-dev:' + account.id).digest('hex').slice(0, 24);
         await prisma.user.update({
           where: { id: account.id },
           data: { deviceId: devId }
@@ -1435,7 +1442,8 @@ export class SportyBetAPI {
       const { status: detailStatus, bodyText: rawText } = await this.fetchGet(
         url,
         { Cookie: sessionToken },
-        12000
+        12000,
+        sessionToken
       );
       let data: any = {};
       if (detailStatus >= 200 && detailStatus < 300) {
