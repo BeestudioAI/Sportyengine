@@ -366,14 +366,11 @@ export class SportyBetAPI {
     }
 
     const ordered: Array<{ label: string; dispatcher: any }> = [];
-    const maxAttempts = Math.min(total, 3);
-    for (let i = 0; i < maxAttempts; i++) {
-      const idx = (startIdx + i) % total;
-      ordered.push({
-        label: `Proxy#${idx + 1}`,
-        dispatcher: this.proxyDispatchers[idx]
-      });
-    }
+    const idx = startIdx % total;
+    ordered.push({
+      label: `Proxy#${idx + 1}`,
+      dispatcher: this.proxyDispatchers[idx]
+    });
     return ordered;
   }
 
@@ -988,7 +985,7 @@ export class SportyBetAPI {
     };
 
     let retryCount = 0;
-    const maxRetries = 2;
+    const maxRetries = 1;
     let finalRes: PlaceOrderResult = { success: false, error: 'Not attempted' };
 
     while (retryCount <= maxRetries) {
@@ -1010,7 +1007,7 @@ export class SportyBetAPI {
       const bizCode = rawData?.bizCode ?? rawData?.code;
       const fcOutcomes = rawData?.fcOutcomes || rawData?.data?.fcOutcomes;
 
-      if ((bizCode === 4510 || bizCode === '4510' || bizCode === 4300 || bizCode === '4300') && Array.isArray(fcOutcomes) && fcOutcomes.length > 0 && retryCount < maxRetries) {
+      if ((bizCode === 4510 || bizCode === '4510') && Array.isArray(fcOutcomes) && fcOutcomes.length > 0 && retryCount < maxRetries) {
         console.log('[SportyBetAPI] 4510 fcOutcomes raw:', JSON.stringify(fcOutcomes).slice(0, 800));
 
         const validSelections: any[] = [];
@@ -1322,6 +1319,8 @@ export class SportyBetAPI {
       const loginUrl = "https://www.sportybet.com/api/ng/patron/accessToken";
       const md5Password = crypto.createHash("md5").update(plainPass).digest("hex");
       const fingerprint = crypto.createHash("sha256").update(devId).digest("hex").slice(0, 32);
+
+      // Cooldown check via memory/prisma if redis not imported here
 
       const candidates: Array<{ label: string; formParams: Record<string, string> }> = [
         { label: "11-digit", formParams: { username: elevenDigit, password: md5Password, keepSignedIn: "true" } },

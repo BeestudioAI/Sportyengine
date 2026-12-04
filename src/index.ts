@@ -26,8 +26,8 @@ const worker = setupWorker(bot);
 startBackgroundWorkers(bot);
 console.log('[Worker] BullMQ worker & background keep-alive/settlement workers initialized');
 
-// Schedule Polling every 20 seconds for X handles (speeded up & deduplicated)
-setInterval(pollXHandles, 20 * 1000);
+// Schedule Polling every 45 seconds for X handles (free ProxyPro X poller)
+setInterval(pollXHandles, 45 * 1000);
 
 // Schedule Polling every 20 seconds for pending Paystack deposits
 setInterval(() => pollPendingDeposits(bot), 20 * 1000);

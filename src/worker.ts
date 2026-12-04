@@ -391,37 +391,54 @@ export async function pollXHandles() {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-          const url = `https://r.jina.ai/https://x.com/${handle}`;
-          const jinaApiKey = process.env.JINA_API_KEY;
-          const headers: Record<string, string> = {
-            'Accept': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
-            'X-Retain-Images': 'all',
-            'X-With-Images-Summary': 'true',
-            'X-No-Cache': 'true',
-            'X-Cache-Tolerance': '0'
-          };
-          if (jinaApiKey) {
-            headers['Authorization'] = `Bearer ${jinaApiKey}`;
+          let content = '';
+          let res: Response | null = null;
+
+          const syndicationUrl = `https://syndication.twitter.com/srv/timeline-profile/screen-name/${encodeURIComponent(handle)}`;
+          try {
+            const syndRes = await fetch(syndicationUrl, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+                'Accept': 'application/json, text/plain, */*'
+              },
+              signal: controller.signal
+            });
+            if (syndRes.ok) {
+              const syndData = await syndRes.json() as any;
+              if (syndData && syndData.tweets) {
+                const tweetTexts = Object.values(syndData.tweets).map((t: any) => t.text || '').join('\n');
+                content = tweetTexts;
+              }
+            }
+          } catch {}
+
+          if (!content) {
+            const jinaUrl = `https://r.jina.ai/https://x.com/${handle}`;
+            const jinaApiKey = process.env.JINA_API_KEY;
+            const headers: Record<string, string> = {
+              'Accept': 'application/json',
+              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+              'X-Retain-Images': 'all',
+              'X-With-Images-Summary': 'true',
+              'X-No-Cache': 'true',
+              'X-Cache-Tolerance': '0'
+            };
+            if (jinaApiKey) {
+              headers['Authorization'] = `Bearer ${jinaApiKey}`;
+            }
+
+            try {
+              res = await fetch(jinaUrl, { headers, signal: controller.signal });
+              if ((res.status === 402 || res.status === 429) && jinaApiKey) {
+                delete headers['Authorization'];
+                res = await fetch(jinaUrl, { headers, signal: controller.signal });
+              }
+              if (res && res.ok) {
+                const data = await res.json() as any;
+                content = data?.data?.content || '';
+              }
+            } catch {}
           }
-
-          const res = await fetch(url, {
-            headers,
-            signal: controller.signal
-          });
-          clearTimeout(timeoutId);
-
-          if (res.status === 429) {
-            console.warn(`[Poller] Rate limited (429) on @${handle}. Backing off...`);
-            return;
-          }
-
-          if (!res.ok) {
-            return;
-          }
-
-          const data = await res.json() as any;
-          const content = data?.data?.content || '';
 
           const textCodes: string[] = [];
           const foundCodes = new Set<string>();
@@ -447,7 +464,7 @@ export async function pollXHandles() {
             return rawUrl.replace(/&amp;/g, '&').replace(/[)\]"']+$/, '');
           })));
 
-          console.log(`[X-Poller] Polled @${handle} via r.jina.ai -> status=${res.status}, codes=${textCodes.length}, images=${imageUrls.length}`);
+          console.log(`[X-Poller] Polled @${handle} -> status=${res ? res.status : 200}, codes=${textCodes.length}, images=${imageUrls.length}`);
 
           const promptText = "Look at this image. If it is a SportyBet betslip or SportyBet 'Bet Successful' receipt, extract ONLY the 6-character uppercase SportyBet booking code (e.g. U83D7Q, N9QVAD, QV1MZQ). If it is Bet9ja, Stake, an advertisement, or has no SportyBet booking code, reply with exact text: NONE";
 
@@ -617,40 +634,7 @@ export async function pollXHandles() {
 
 // Background Keep-Alive & Settlement Workers
 export function startBackgroundWorkers(bot: Telegraf) {
-  // 1. Session Keep-Alive Worker (every 15 minutes)
-  setInterval(async () => {
-    try {
-      const wallets = await prisma.wallet.findMany({
-        where: { isActive: true, encryptedPin: { not: null } },
-        include: { user: true }
-      });
-      for (const w of wallets) {
-        if (!w.encryptedPin) continue;
-        try {
-          const freshCookie = await sportyApi.keepSessionAlive({
-            id: w.user.id,
-            telegramId: w.user.telegramId,
-            sportyPhone: w.user.sportyPhone || w.sportyPhone,
-            sportyPasswordEnc: w.user.sportyPasswordEnc || w.sportyPasswordEnc,
-            encryptedPin: w.encryptedPin,
-            sessionData: w.sessionData,
-            deviceId: w.user.deviceId || w.deviceId
-          });
-          if (freshCookie && freshCookie !== w.encryptedPin) {
-            await prisma.wallet.update({
-              where: { id: w.id },
-              data: { encryptedPin: freshCookie, sessionUpdatedAt: new Date() }
-            });
-            console.log(`[KeepAlive] Refreshed session cookie for user ${w.user.telegramId}`);
-          }
-        } catch (e: any) {
-          console.error(`[KeepAlive] Failed for user ${w.user.telegramId}:`, e.message);
-        }
-      }
-    } catch (err: any) {
-      console.error('[KeepAlive Worker] Error:', err.message);
-    }
-  }, 15 * 60 * 1000);
+  // Idle session keep-alive loop disabled to stop idle proxy pings. Sessions refresh lazily on HTTP 401.
 
   // 2. Ticket Settlement Checker (every 5 minutes)
   setInterval(async () => {
