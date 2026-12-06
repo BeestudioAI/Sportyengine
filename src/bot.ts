@@ -1117,6 +1117,59 @@ export function setupBot(): Telegraf {
     return renderDashboard(ctx, telegramId, false);
   });
 
+  bot.command('stats', async (ctx) => {
+    const telegramId = ctx.from.id.toString();
+    const user = await prisma.user.findUnique({ where: { telegramId } });
+    if (!isAdminUser(user, telegramId)) {
+      return ctx.reply('❌ Unauthorized admin command.');
+    }
+
+    try {
+      const totalUsers = await prisma.user.count();
+      const activeLinkedUsers = await prisma.user.count({
+        where: {
+          OR: [
+            { sportyPhone: { not: null } },
+            { sportyPasswordEnc: { not: null } }
+          ]
+        }
+      });
+      const now = new Date();
+      const activeSubs = await prisma.user.count({
+        where: {
+          OR: [
+            { subscriptionExpiresAt: { gt: now } },
+            { isFreePass: true }
+          ]
+        }
+      });
+      
+      const uniqueHandlesCount = await prisma.subscription.findMany({
+        select: { xHandle: true },
+        distinct: ['xHandle']
+      }).then(res => res.length);
+
+      const totalBets = await prisma.betRecord.count();
+      const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const betsLast24h = await prisma.betRecord.count({
+        where: { createdAt: { gte: twentyFourHoursAgo } }
+      });
+
+      return ctx.reply(
+        `📊 *Engine Statistics & Metrics*\n\n` +
+        `👥 Total Users: *\`${totalUsers}\`*\n` +
+        `📱 Active Linked Sporty Accounts: *\`${activeLinkedUsers}\`*\n` +
+        `💎 Active Subscriptions / Passes: *\`${activeSubs}\`*\n` +
+        `📡 Unique Tracked X Handles: *\`${uniqueHandlesCount}\`*\n` +
+        `🎲 Total Bets Placed (All-Time): *\`${totalBets}\`*\n` +
+        `⏱️ Total Bets Placed (Last 24h): *\`${betsLast24h}\`*`,
+        { parse_mode: 'Markdown' }
+      );
+    } catch (err: any) {
+      return ctx.reply(`❌ Error fetching stats: ${err.message}`);
+    }
+  });
+
   bot.command('help', async (ctx) => {
     return ctx.reply(
       `❓ *Road To Milli - Help & Guide*\n\n` +

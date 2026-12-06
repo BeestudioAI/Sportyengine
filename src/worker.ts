@@ -5,7 +5,13 @@ import { sportyApi } from './services/sportyService.js';
 import { hasActiveSubscription } from './bot.js';
 import { Telegraf } from 'telegraf';
 
-export const betQueue = new Queue('sporty-bet-queue', { connection: redis });
+export const betQueue = new Queue('sporty-bet-queue', {
+  connection: redis,
+  defaultJobOptions: {
+    removeOnComplete: { age: 86400, count: 500 },
+    removeOnFail: { age: 86400, count: 500 }
+  }
+});
 
 import { resolveShareCodeCached, placeOrderWithResilience } from './services/shareCache.js';
 
