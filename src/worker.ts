@@ -385,26 +385,39 @@ function isValidSportyCode(token: string, isOcr: boolean = false): boolean {
   return true;
 }
 
-const FAST_POLL_DEFAULT = '39billion';
-let isFastLanePollingActive = false;
+// Unified poller: every unique subscribed handle is polled equally on one 15s cycle,
+// processed in parallel batches of 6 so 20-30 handles finish in seconds, not sequentially.
+const POLL_BATCH_SIZE = 6;
+const MIRROR_TIMEOUT_MS = 4000;
+const HANDLE_TIMEOUT_MS = 20000;
+const MIRROR_COOLDOWN_MS = 5 * 60 * 1000;
+let pollTickCounter = 0;
 
-export function getFastPollHandles(): string[] {
-  const raw = process.env.FAST_POLL_HANDLES || FAST_POLL_DEFAULT;
-  return Array.from(new Set(
-    raw.split(',')
-      .map(h => h.trim().toLowerCase().replace(/^@+/, ''))
-      .filter(Boolean)
-  ));
+// Live health of each RSS mirror: mirrors that 4xx/451/DNS-fail/return anti-bot HTML
+// are put on a 5-minute cooldown so they never eat the tick budget again immediately.
+const mirrorCooldownUntil = new Map<string, number>();
+
+function isMirrorCoolingDown(host: string): boolean {
+  return Date.now() < (mirrorCooldownUntil.get(host) || 0);
 }
 
-async function runPollCycle(fastLane: boolean) {
-  const cycleActive = fastLane ? isFastLanePollingActive : isPollingActive;
-  if (cycleActive) {
-    console.log(`[X-Poller] Previous ${fastLane ? 'fast-lane' : 'slow-lane'} poll cycle still running, skipping overlap.`);
+function markMirrorDown(host: string, reason: string): void {
+  const wasCooling = isMirrorCoolingDown(host);
+  mirrorCooldownUntil.set(host, Date.now() + MIRROR_COOLDOWN_MS);
+  if (!wasCooling) console.log(`[X-Poller] Mirror @${host} down (${reason}) — cooling down for 5m`);
+}
+
+function markMirrorUp(host: string): void {
+  if (mirrorCooldownUntil.delete(host)) console.log(`[X-Poller] Mirror @${host} recovered`);
+}
+
+export async function pollXHandles() {
+  if (isPollingActive) {
+    console.log('[X-Poller] Previous 15s poll cycle still running, skipping overlap.');
     return;
   }
-  if (fastLane) isFastLanePollingActive = true;
-  else isPollingActive = true;
+  isPollingActive = true;
+  const tick = ++pollTickCounter;
 
   try {
     const activeSubs = await prisma.subscription.findMany({
@@ -413,66 +426,124 @@ async function runPollCycle(fastLane: boolean) {
     });
 
     const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
-    const fastHandles = getFastPollHandles();
-    let uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
-
-    // Fast lane polls ONLY FAST_POLL_HANDLES every 8s; slow lane polls everything else every 45s.
-    uniqueHandles = fastLane
-      ? uniqueHandles.filter(h => fastHandles.includes(h))
-      : uniqueHandles.filter(h => !fastHandles.includes(h));
-
-    console.log(`[X-Poller] Cycle tick (${fastLane ? '8s fast-lane' : '45s slow-lane'}): activeUniqueHandles=${uniqueHandles.length}${fastLane ? ' handles=' + uniqueHandles.join(',') : ''}`);
+    const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
 
     if (uniqueHandles.length === 0) {
-      if (fastLane) isFastLanePollingActive = false;
-      else isPollingActive = false;
+      console.log('[X-Poller] Cycle tick (15s): activeUniqueHandles=0 (nothing subscribed)');
+      isPollingActive = false;
       return;
     }
 
-    await Promise.allSettled(
-      uniqueHandles.map(async (handle) => {
+    const batches: string[][] = [];
+    for (let i = 0; i < uniqueHandles.length; i += POLL_BATCH_SIZE) {
+      batches.push(uniqueHandles.slice(i, i + POLL_BATCH_SIZE));
+    }
+
+    console.log(`[X-Poller] Cycle tick (15s, tick #${tick}): activeUniqueHandles=${uniqueHandles.length}, batches=${batches.length}`);
+
+    for (const batch of batches) {
+      await Promise.allSettled(
+        batch.map(async (handle) => {
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 10000);
+          const timeoutId = setTimeout(() => controller.abort(), HANDLE_TIMEOUT_MS);
 
           let content = '';
           let res: Response | null = null;
           let items: Array<{ title: string; description: string; link: string; pubDate: string; mediaUrl?: string }> = [];
 
-          const rssMirrors = [
-            `https://xcancel.com/${encodeURIComponent(handle)}/rss`,
-            `https://nitter.poast.org/${encodeURIComponent(handle)}/rss`,
-            `https://nitter.privacyredirect.com/${encodeURIComponent(handle)}/rss`
-          ];
+          // Rotate the starting mirror per handle/tick so no single mirror is hammered and
+          // a flaky one cannot consistently sit first in line.
+          const mirrorHosts = ['xcancel.com', 'nitter.poast.org', 'nitter.privacyredirect.com'];
+          const rotateBy = (handle.length + tick + foundHandleOffset(handle)) % mirrorHosts.length;
+          const rotatedHosts = [...mirrorHosts.slice(rotateBy), ...mirrorHosts.slice(0, rotateBy)];
+          const liveHosts = rotatedHosts.filter(h => !isMirrorCoolingDown(h));
+          // If every mirror is cooling down, probe a single rotated host so recovery is still detected.
+          const attemptHosts = liveHosts.length > 0 ? liveHosts : [rotatedHosts[0]];
+          if (liveHosts.length === 0) {
+            console.log(`[X-Poller] All RSS mirrors cooling down — probing @${attemptHosts[0]} only before jina fallback`);
+          }
 
-          for (const rssUrl of rssMirrors) {
+          for (const rssHost of attemptHosts) {
+            if (content) break;
+            const rssUrl = `https://${rssHost}/${encodeURIComponent(handle)}/rss`;
+
+            const mirrorController = new AbortController();
+            const mirrorTimeoutId = setTimeout(() => mirrorController.abort(), MIRROR_TIMEOUT_MS);
+
             try {
               const rssRes = await fetch(rssUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X)' },
-                signal: controller.signal
+                headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1' },
+                signal: mirrorController.signal
               });
-              if (rssRes.ok) {
-                const rssXml = await rssRes.text();
-                const itemRegex = /<item>([\s\S]*?)<\/item>/g;
-                let match;
-                while ((match = itemRegex.exec(rssXml)) !== null) {
-                  const itemHtml = match[1];
-                  const titleMatch = itemHtml.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
-                  const descMatch = itemHtml.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/);
-                  const mediaMatch = itemHtml.match(/<enclosure[^>]+url="([^"]+)"/i) || itemHtml.match(/<img[^>]+src="([^"]+)"/i);
 
-                  const title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : '';
-                  const desc = descMatch ? descMatch[1].replace(/<[^>]+>/g, '').trim() : '';
-                  const mediaUrl = mediaMatch ? mediaMatch[1] : undefined;
+              if (!rssRes.ok) {
+                console.log(`[X-Poller] Mirror ${rssUrl} HTTP ${rssRes.status} — failing over`);
+                markMirrorDown(rssHost, `HTTP ${rssRes.status}`);
+                continue;
+              }
 
-                  items.push({ title, description: desc, link: '', pubDate: '', mediaUrl });
-                }
-                if (items.length > 0) {
-                  content = items.map(i => i.title + '\n' + i.description).join('\n');
-                  break;
+              const rssXml = await rssRes.text();
+
+              // Anti-bot / empty pages often return 200 with no feed XML at all.
+              const hasItemTags = /<item(?:\s[^>]*)?>/i.test(rssXml);
+              const hasEntryTags = /<entry(?:\s[^>]*)?>/i.test(rssXml);
+              if (!hasItemTags && !hasEntryTags) {
+                console.log(`[X-Poller] Mirror ${rssUrl} returned HTTP 200 with no <item>/<entry> tags (anti-bot or empty page) — failing over`);
+                markMirrorDown(rssHost, 'HTTP 200 without feed XML');
+                continue;
+              }
+
+              const itemRegex = /<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi;
+              const entryRegex = /<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/gi;
+              let match;
+
+              while ((match = itemRegex.exec(rssXml)) !== null) {
+                const itemHtml = match[1];
+                const titleMatch = itemHtml.match(/<title[^>]*>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+                const descMatch = itemHtml.match(/<description[^>]*>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/);
+                const mediaMatch = itemHtml.match(/<enclosure[^>]+url="([^"]+)"/i) || itemHtml.match(/<img[^>]+src="([^"]+)"/i);
+
+                items.push({
+                  title: titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : '',
+                  description: descMatch ? descMatch[1].replace(/<[^>]+>/g, '').trim() : '',
+                  link: '', pubDate: '',
+                  mediaUrl: mediaMatch ? mediaMatch[1] : undefined
+                });
+              }
+
+              if (items.length === 0) {
+                while ((match = entryRegex.exec(rssXml)) !== null) {
+                  const entryHtml = match[1];
+                  const titleMatch = entryHtml.match(/<title[^>]*>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+                  const descMatch = entryHtml.match(/<(?:content|summary)[^>]*>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/(?:content|summary)>/);
+                  const mediaMatch = entryHtml.match(/<enclosure[^>]+url="([^"]+)"/i) || entryHtml.match(/<img[^>]+src="([^"]+)"/i);
+
+                  items.push({
+                    title: titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : '',
+                    description: descMatch ? descMatch[1].replace(/<[^>]+>/g, '').trim() : '',
+                    link: '', pubDate: '',
+                    mediaUrl: mediaMatch ? mediaMatch[1] : undefined
+                  });
                 }
               }
-            } catch {}
+
+              if (items.length > 0) {
+                content = items.map(i => i.title + '\n' + i.description).join('\n');
+                console.log(`[X-Poller] Mirror ${rssUrl} -> ${items.length} feed item(s) (valid)`);
+                markMirrorUp(rssHost);
+                break;
+              }
+
+              console.log(`[X-Poller] Mirror ${rssUrl} had feed tags but 0 parseable items — failing over`);
+              markMirrorDown(rssHost, 'feed tags but 0 items');
+            } catch (mirrorErr: any) {
+              const reason = mirrorErr?.name === 'AbortError' ? `${MIRROR_TIMEOUT_MS}ms timeout` : mirrorErr.message;
+              console.log(`[X-Poller] Mirror ${rssUrl} failed (${reason}) — failing over`);
+              markMirrorDown(rssHost, reason);
+            } finally {
+              clearTimeout(mirrorTimeoutId);
+            }
           }
 
           if (!content) {
@@ -537,6 +608,10 @@ async function runPollCycle(fastLane: boolean) {
                 }
               }
             }
+          }
+
+          if (!content) {
+            console.log(`[X-Poller] No RSS/jina/syndication content for @${handle} this tick`);
           }
 
           const imageRegex = /https:\/\/pbs\.twimg\.com\/media\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&.-]+)?/g;
@@ -754,13 +829,13 @@ async function runPollCycle(fastLane: boolean) {
             console.error(`[X-Poller] Error polling @${handle}:`, err.message);
           }
         }
-      })
-    );
+        })
+      );
+    }
   } catch (err: any) {
-    console.error(`[X-Poller] Error in ${fastLane ? 'fast-lane' : 'slow-lane'} poll cycle:`, err.message);
+    console.error('[X-Poller] Error in 15s unified poll cycle:', err.message);
   } finally {
-    if (fastLane) isFastLanePollingActive = false;
-    else isPollingActive = false;
+    isPollingActive = false;
   }
 }
 
@@ -816,12 +891,13 @@ async function directExecuteBets(code: string, xHandle: string, users: any[], pr
   }));
 }
 
-export async function pollXHandles() {
-  return runPollCycle(false);
-}
-
-export async function pollFastLaneHandles() {
-  return runPollCycle(true);
+// Deterministic per-handle offset so mirror rotation differs per handle within the same tick.
+function foundHandleOffset(handle: string): number {
+  let hash = 0;
+  for (let i = 0; i < handle.length; i++) {
+    hash = (hash * 31 + handle.charCodeAt(i)) % 1000003;
+  }
+  return hash;
 }
 
 // Background Keep-Alive & Settlement Workers
