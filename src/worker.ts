@@ -22,7 +22,16 @@ export function setupWorker(bot: Telegraf) {
   const worker = new Worker(
     'sporty-bet-queue',
     async (job) => {
-      const { bookingCode, xHandle, tweetId, userId } = job.data;
+      const { bookingCode, xHandle, tweetId, userId, preloadedSlipKey } = job.data;
+      let preloadedShare: any = job.data.preloadedShare || null;
+      if (!preloadedShare && preloadedSlipKey) {
+        try {
+          const cachedSlip = await redis.get(preloadedSlipKey);
+          if (cachedSlip) preloadedShare = JSON.parse(cachedSlip);
+        } catch (slipReadErr: any) {
+          console.log(`[Worker] Slip cache read failed for ${bookingCode}: ${slipReadErr.message}`);
+        }
+      }
       console.log(`[Worker] Processing booking code ${bookingCode} from @${xHandle} for user ${userId || 'all'}`);
 
       const lockUserId = userId || 'global';
@@ -66,7 +75,9 @@ export function setupWorker(bot: Telegraf) {
         }
 
         // 2. Resolve share code first to verify odds & outcomes
-      const shareResult = await sportyApi.resolveShareCode(bookingCode);
+      const shareResult = (preloadedShare && preloadedShare.success && preloadedShare.raw?.data?.ticket)
+        ? preloadedShare
+        : await sportyApi.resolveShareCode(bookingCode);
       if (!shareResult.success) {
         console.log(`[Worker] Failed to resolve booking code ${bookingCode}: ${shareResult.error}`);
         return;
@@ -160,8 +171,10 @@ export function setupWorker(bot: Telegraf) {
             sessionToken: wallet.encryptedPin || wallet.sessionData || '',
             bookingCode,
             stake: stakeNum,
-            preferFlex: user.flexMode
-          });
+            preferFlex: user.flexMode,
+            userId: user.id,
+            preloadedShare: shareResult
+          } as any);
 
           if (orderResult.success) {
             await prisma.bet.update({
@@ -220,7 +233,7 @@ export function setupWorker(bot: Telegraf) {
         await redis.del(userLockKey);
       }
     },
-    { connection: redis, concurrency: 15 }
+    { connection: redis, concurrency: 40, drainDelay: 15, stalledInterval: 120000 }
   );
 
   worker.on('completed', (job) => {
@@ -372,12 +385,27 @@ function isValidSportyCode(token: string, isOcr: boolean = false): boolean {
   return true;
 }
 
-export async function pollXHandles() {
-  if (isPollingActive) {
-    console.log('[X-Poller] Previous poll cycle still running, skipping overlap.');
+const FAST_POLL_DEFAULT = '39billion';
+let isFastLanePollingActive = false;
+
+export function getFastPollHandles(): string[] {
+  const raw = process.env.FAST_POLL_HANDLES || FAST_POLL_DEFAULT;
+  return Array.from(new Set(
+    raw.split(',')
+      .map(h => h.trim().toLowerCase().replace(/^@+/, ''))
+      .filter(Boolean)
+  ));
+}
+
+async function runPollCycle(fastLane: boolean) {
+  const cycleActive = fastLane ? isFastLanePollingActive : isPollingActive;
+  if (cycleActive) {
+    console.log(`[X-Poller] Previous ${fastLane ? 'fast-lane' : 'slow-lane'} poll cycle still running, skipping overlap.`);
     return;
   }
-  isPollingActive = true;
+  if (fastLane) isFastLanePollingActive = true;
+  else isPollingActive = true;
+
   try {
     const activeSubs = await prisma.subscription.findMany({
       where: { isActive: true },
@@ -385,11 +413,21 @@ export async function pollXHandles() {
     });
 
     const eligibleSubs = activeSubs.filter(sub => hasActiveSubscription(sub.user, sub.user.telegramId));
-    const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
+    const fastHandles = getFastPollHandles();
+    let uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
 
-    console.log(`[X-Poller] Cycle tick (45s): activeUniqueHandles=${uniqueHandles.length}`);
+    // Fast lane polls ONLY FAST_POLL_HANDLES every 8s; slow lane polls everything else every 45s.
+    uniqueHandles = fastLane
+      ? uniqueHandles.filter(h => fastHandles.includes(h))
+      : uniqueHandles.filter(h => !fastHandles.includes(h));
 
-    if (uniqueHandles.length === 0) return;
+    console.log(`[X-Poller] Cycle tick (${fastLane ? '8s fast-lane' : '45s slow-lane'}): activeUniqueHandles=${uniqueHandles.length}${fastLane ? ' handles=' + uniqueHandles.join(',') : ''}`);
+
+    if (uniqueHandles.length === 0) {
+      if (fastLane) isFastLanePollingActive = false;
+      else isPollingActive = false;
+      return;
+    }
 
     await Promise.allSettled(
       uniqueHandles.map(async (handle) => {
@@ -644,21 +682,69 @@ export async function pollXHandles() {
             console.log(`[X-Poller] Code ${code} from @${handle} matched ${handleUsers.length} active subscriber(s)`);
             if (handleUsers.length === 0) {
               console.log(`[X-Poller] No active subscribers found for handle @${handle} (normalized: ${normalizedHandle}). Eligible handles in memory: ${eligibleSubs.map(s => s.xHandle).join(', ')}`);
+              continue;
             }
-            for (const u of handleUsers) {
-              const globalDedupKey = `seen:code:${code}`;
-              const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
 
-              if (isNewGlobal) {
-                await betQueue.add('place-bet', {
-                  bookingCode: code,
-                  xHandle: handle,
-                  userId: u.id
-                });
-                console.log(`[Poller] Found new booking code ${code} from @${handle}. Enqueued for user ${u.telegramId}.`);
+            const globalDedupKey = `seen:code:${code}`;
+            const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
+            if (!isNewGlobal) {
+              console.log(`[X-Poller] Skipping ${code} for @${handle}: already processed (seen in Redis)`);
+              continue;
+            }
+
+            // Pre-fetch the slip ONCE so all subscriber jobs skip /orders/share/<code>.
+            // The slip is stored ONCE in Redis (short TTL) — never duplicated across job payloads,
+            // so a 200-user fan-out does not balloon the 30 MB Redis instance.
+            let preloadedShare: any = null;
+            let preloadedSlipKey: string | undefined;
+            try {
+              const prefetched = await resolveShareCodeCached(code);
+              if (prefetched && prefetched.success && prefetched.raw?.data?.ticket) {
+                preloadedShare = prefetched;
+                preloadedSlipKey = `slip:prefetch:${code}`;
+                const slimPreload = {
+                  success: true,
+                  totalOdds: prefetched.totalOdds,
+                  outcomes: prefetched.outcomes || [],
+                  raw: {
+                    data: {
+                      ticket: prefetched.raw?.data?.ticket,
+                      outcomes: prefetched.raw?.data?.outcomes || [],
+                      unavailableOutcomes: prefetched.raw?.data?.unavailableOutcomes || []
+                    }
+                  }
+                };
+                try {
+                  await redis.set(preloadedSlipKey, JSON.stringify(slimPreload), 'EX', 900);
+                } catch (slipStoreErr: any) {
+                  preloadedSlipKey = undefined;
+                  console.log(`[X-Poller] Could not cache slip ${code} in Redis (${slipStoreErr.message}) — workers will resolve.`);
+                }
+                const foldCount = (prefetched.raw?.data?.ticket?.selections || prefetched.outcomes || []).length;
+                console.log(`[X-Poller] Pre-fetched slip ${code}: odds=${prefetched.totalOdds ?? 'n/a'}, folds=${foldCount}, cached=${Boolean(preloadedSlipKey)}`);
               } else {
-                console.log(`[X-Poller] Skipping ${code} for @${handle}: already processed (seen in Redis)`);
+                console.log(`[X-Poller] Pre-fetch failed for ${code}: ${prefetched?.error || 'invalid ticket'} — workers will resolve.`);
               }
+            } catch (prefetchErr: any) {
+              console.log(`[X-Poller] Pre-fetch error for ${code}: ${prefetchErr.message} — workers will resolve.`);
+            }
+
+            const jobs = handleUsers.map((u: any) => ({
+              name: 'place-bet',
+              data: {
+                bookingCode: code,
+                xHandle: handle,
+                userId: u.id,
+                ...(preloadedSlipKey ? { preloadedSlipKey } : {})
+              }
+            }));
+
+            try {
+              await betQueue.addBulk(jobs as any);
+              console.log(`[Poller] Bulk-enqueued ${jobs.length} job(s) for new booking code ${code} from @${handle}.`);
+            } catch (bulkErr: any) {
+              console.error(`[X-Poller] addBulk failed for ${code} (${bulkErr.message}) — falling back to direct Promise.allSettled execution.`);
+              await directExecuteBets(code, handle, handleUsers, preloadedShare);
             }
           }
         } catch (err: any) {
@@ -671,10 +757,71 @@ export async function pollXHandles() {
       })
     );
   } catch (err: any) {
-    console.error('[X-Poller] Error in pollXHandles:', err.message);
+    console.error(`[X-Poller] Error in ${fastLane ? 'fast-lane' : 'slow-lane'} poll cycle:`, err.message);
   } finally {
-    isPollingActive = false;
+    if (fastLane) isFastLanePollingActive = false;
+    else isPollingActive = false;
   }
+}
+
+// Redis-independent fallback: place bets directly for every subscriber in parallel.
+async function directExecuteBets(code: string, xHandle: string, users: any[], preloadedShare: any) {
+  await Promise.allSettled(users.map(async (u: any) => {
+    try {
+      const dbUser = await prisma.user.findUnique({ where: { id: u.id }, include: { wallets: true } });
+      if (!dbUser || !hasActiveSubscription(dbUser, dbUser.telegramId)) return;
+
+      const wallet = dbUser.wallets[0];
+      if (!wallet || !wallet.isActive || (!wallet.encryptedPin && !wallet.sessionData)) return;
+
+      const dedupeKey = `seen:bet:${dbUser.id}:${xHandle}:${code}`;
+      const firstSeen = await redis.set(dedupeKey, '1', 'EX', 86400, 'NX').catch(() => '1');
+      if (!firstSeen) return;
+
+      const stakeNum = Number(dbUser.stake);
+      if (Number(dbUser.balance) < stakeNum) return;
+
+      const orderResult = await sportyApi.placeOrder({
+        phone: wallet.phone || '',
+        sessionToken: wallet.encryptedPin || wallet.sessionData || '',
+        bookingCode: code,
+        stake: stakeNum,
+        preferFlex: dbUser.flexMode,
+        userId: dbUser.id,
+        preloadedShare
+      } as any);
+
+      if (orderResult.success) {
+        await prisma.betRecord.create({
+          data: {
+            userId: dbUser.id,
+            bookingCode: code,
+            handle: xHandle,
+            stake: stakeNum,
+            status: 'PLACED',
+            sportyBetRef: orderResult.orderId
+          }
+        }).catch(() => {});
+        await prisma.user.update({
+          where: { id: dbUser.id },
+          data: { totalBetsPlaced: { increment: 1 } }
+        }).catch(() => {});
+        console.log(`[X-Poller] Fallback placed bet ${code} for user ${dbUser.telegramId} (order ${orderResult.orderId}).`);
+      } else {
+        console.error(`[X-Poller] Fallback placement failed for user ${dbUser.telegramId}: ${orderResult.error}`);
+      }
+    } catch (e: any) {
+      console.error(`[X-Poller] Fallback execution error for user ${u.telegramId || u.id}:`, e.message);
+    }
+  }));
+}
+
+export async function pollXHandles() {
+  return runPollCycle(false);
+}
+
+export async function pollFastLaneHandles() {
+  return runPollCycle(true);
 }
 
 // Background Keep-Alive & Settlement Workers

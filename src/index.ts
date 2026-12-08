@@ -3,7 +3,7 @@ import cors from 'cors';
 import { CONFIG, prisma } from './config.js';
 import { setupBot } from './bot.js';
 import { paystackService } from './services/paystackService.js';
-import { setupWorker, pollXHandles, pollPendingDeposits, startBackgroundWorkers } from './worker.js';
+import { setupWorker, pollXHandles, pollFastLaneHandles, getFastPollHandles, pollPendingDeposits, startBackgroundWorkers } from './worker.js';
 
 const app = express();
 app.use(cors());
@@ -26,8 +26,13 @@ const worker = setupWorker(bot);
 startBackgroundWorkers(bot);
 console.log('[Worker] BullMQ worker & background keep-alive/settlement workers initialized');
 
-// Schedule Polling every 45 seconds for X handles (free ProxyPro X poller)
+// Slow lane: every 45 seconds for all non-priority X handles (free ProxyPro X poller)
 setInterval(pollXHandles, 45 * 1000);
+
+// Fast lane: every 8 seconds for priority handles (FAST_POLL_HANDLES, default @39billion)
+const fastPollHandles = getFastPollHandles();
+setInterval(pollFastLaneHandles, 8 * 1000);
+console.log(`[X-Poller] Fast lane (8s) armed for: ${fastPollHandles.map(h => '@' + h).join(', ') || 'none'}`);
 
 // Schedule Polling every 20 seconds for pending Paystack deposits
 setInterval(() => pollPendingDeposits(bot), 20 * 1000);

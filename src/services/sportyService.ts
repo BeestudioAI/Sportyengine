@@ -719,9 +719,12 @@ export class SportyBetAPI {
     preferFlex?: boolean;
     userId?: string;
     _retriedLogin?: boolean;
+    preloadedShare?: SportyShareResult;
   }): Promise<PlaceOrderResult> {
     const stickyKey = params.userId || params.phone || 'default';
-    const shareRes = await this.resolveShareCode(params.bookingCode);
+    const shareRes = (params.preloadedShare && params.preloadedShare.success && params.preloadedShare.raw?.data?.ticket)
+      ? params.preloadedShare
+      : await this.resolveShareCode(params.bookingCode);
     if (!shareRes.success || !shareRes.raw || !shareRes.raw.data || !shareRes.raw.data.ticket) {
       return { success: false, error: `Failed to resolve booking code ${params.bookingCode} for order placement: ${shareRes.error || 'Invalid ticket'}` };
     }
@@ -1102,6 +1105,91 @@ export class SportyBetAPI {
         continue;
       }
 
+      // BizCode 4801: "This code is too popular and used up" — one-shot auto-edit recovery.
+      if ((bizCode === 4801 || bizCode === '4801') && body.ticket.selections.length >= 3 && retryCount < maxRetries) {
+        const prevCount = body.ticket.selections.length;
+
+        const selectionMeta = new Map<string, any>();
+        for (const s of rawSelections) {
+          const key = `${String(s.eventId || s.matchId || '')}|${String(s.marketId || s.market?.id || '')}|${String(s.outcomeId || s.outcomeInfo?.id || s.id || '')}`;
+          selectionMeta.set(key, s);
+        }
+
+        const isSuspendedSelection = (meta: any): boolean => {
+          if (!meta) return false;
+          const active = meta.isActive ?? meta.active;
+          if (active === false || active === 0) return true;
+          const prodStatus = meta.productStatus;
+          if (prodStatus !== undefined && prodStatus !== null && Number(prodStatus) !== 0) return true;
+          const mktStatus = meta.marketStatus;
+          if (mktStatus !== undefined && mktStatus !== null && Number(mktStatus) !== 0) return true;
+          for (const m of (meta.markets || meta.marketList || [])) {
+            const mStatus = m.status ?? m.marketStatus;
+            if (mStatus !== undefined && mStatus !== null && Number(mStatus) !== 0) return true;
+            for (const o of (m.outcomes || m.outcomeList || [])) {
+              const oActive = o.isActive ?? o.active;
+              if (oActive === false || oActive === 0) return true;
+            }
+          }
+          return false;
+        };
+
+        const stillActive: any[] = [];
+        for (const sel of body.ticket.selections) {
+          const idParts = String(sel.id || '').split('/');
+          const outcomePart = (idParts[3] || '').split('?')[0];
+          const key = `${String(sel.eventId || '')}|${idParts[2] || ''}|${outcomePart}`;
+          if (isSuspendedSelection(selectionMeta.get(key))) continue;
+          stillActive.push(sel);
+        }
+
+        let nextSelections = stillActive;
+        if (nextSelections.length === prevCount) {
+          // Every leg is still active => SportyBet capped the identical viral combination.
+          // Drop the single lowest-odds leg so the slip becomes a unique (N-1) fold.
+          let lowestIdx = 0;
+          let lowestOdds = Infinity;
+          for (let i = 0; i < nextSelections.length; i++) {
+            const o = Number(nextSelections[i].odds || 1);
+            if (o > 0 && o < lowestOdds) { lowestOdds = o; lowestIdx = i; }
+          }
+          nextSelections = nextSelections.filter((_, i) => i !== lowestIdx);
+        }
+
+        if (nextSelections.length === 0) {
+          return { success: false, error: 'All selections in this booking code are unavailable (BizCode 4801).' };
+        }
+
+        const nextCount = nextSelections.length;
+        body.ticket.selections = nextSelections;
+        (body as any).shareCode = undefined;
+        (body.ticket as any).shareCode = undefined;
+        delete (body as any).shareCode;
+        delete (body.ticket as any).shareCode;
+
+        if (nextCount === 1) {
+          body.orderType = 1;
+          body.ticket.orderType = 1;
+          body.ticket.bets = [{
+            stake: { value: stakeMinor },
+            selectionRefs: [{ selectionIndex: 0 }]
+          }];
+          body.actualPayAmount = stakeMinor;
+        } else {
+          body.orderType = 2;
+          body.ticket.orderType = 2;
+          body.ticket.bets = [{
+            selectedSystems: [nextCount],
+            stake: { value: stakeMinor }
+          }];
+          body.actualPayAmount = stakeMinor;
+        }
+
+        console.log(`[SportyBetAPI] BizCode 4801 auto-edit retry: ${prevCount} -> ${nextCount} folds (shareCode stripped)`);
+        retryCount++;
+        continue;
+      }
+
       break;
     }
 
@@ -1227,11 +1315,14 @@ export class SportyBetAPI {
       const plainPass = decryptPassword(account.sportyPasswordEnc);
       let devId = account.deviceId;
       if (!devId) {
-        devId = crypto.createHash('sha256').update('sporty-dev:' + account.id).digest('hex').slice(0, 24);
-        await prisma.user.update({
-          where: { id: account.id },
-          data: { deviceId: devId }
-        }).catch(() => {});
+        const deviceSeed = account.id || account.sportyPhone || 'sporty-unknown';
+        devId = crypto.createHash('sha256').update('sporty-dev:' + deviceSeed).digest('hex').slice(0, 24);
+        if (account.id) {
+          await prisma.user.update({
+            where: { id: account.id },
+            data: { deviceId: devId }
+          }).catch(() => {});
+        }
       }
 
       const relayUrlEnv = process.env.SPORTY_RELAY_URL;
