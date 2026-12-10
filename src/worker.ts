@@ -52,11 +52,7 @@ export function setupWorker(bot: Telegraf) {
           if (subRecord) {
             const normalizedSubHandle = subRecord.xHandle.replace(/^@+/, '').trim().toLowerCase();
             const normalizedTargetHandle = xHandle.replace(/^@+/, '').trim().toLowerCase();
-            if (normalizedSubHandle === normalizedTargetHandle) {
-              subscriptions = [subRecord];
-            } else {
-              console.log(`[Worker] Subscription handle mismatch for user ${userId}: db=${subRecord.xHandle} vs target=${xHandle}`);
-            }
+            if (normalizedSubHandle === normalizedTargetHandle) subscriptions = [subRecord];
           }
         }
 
@@ -385,13 +381,27 @@ function isValidSportyCode(token: string, isOcr: boolean = false): boolean {
   return true;
 }
 
-// Unified poller: every unique subscribed handle is polled equally on one 15s cycle,
+// Unified poller: every unique subscribed handle is polled equally on one 10s cycle,
 // processed in parallel batches of 6 so 20-30 handles finish in seconds, not sequentially.
 const POLL_BATCH_SIZE = 6;
 const MIRROR_TIMEOUT_MS = 4000;
 const HANDLE_TIMEOUT_MS = 20000;
 const MIRROR_COOLDOWN_MS = 5 * 60 * 1000;
+const GLOBAL_RSS_PROBE_INTERVAL_MS = 5 * 60 * 1000;
+const MEMORY_SEEN_TTL_MS = 24 * 60 * 60 * 1000;
 let pollTickCounter = 0;
+let lastGlobalRssProbeAt = 0;
+
+// RAM fast-path for booking codes already seen/processed. Lets the poller skip
+// Prisma/Redis lookups on old timeline codes at 0ms on subsequent ticks.
+export const memorySeenCache = new Map<string, number>();
+
+export function pruneMemorySeenCache(): void {
+  const cutoff = Date.now() - MEMORY_SEEN_TTL_MS;
+  for (const [key, seenAt] of memorySeenCache) {
+    if (seenAt < cutoff) memorySeenCache.delete(key);
+  }
+}
 
 // Live health of each RSS mirror: mirrors that 4xx/451/DNS-fail/return anti-bot HTML
 // are put on a 5-minute cooldown so they never eat the tick budget again immediately.
@@ -413,7 +423,7 @@ function markMirrorUp(host: string): void {
 
 export async function pollXHandles() {
   if (isPollingActive) {
-    console.log('[X-Poller] Previous 15s poll cycle still running, skipping overlap.');
+    console.log('[X-Poller] Previous 10s poll cycle still running, skipping overlap.');
     return;
   }
   isPollingActive = true;
@@ -429,7 +439,7 @@ export async function pollXHandles() {
     const uniqueHandles = Array.from(new Set(eligibleSubs.map(s => s.xHandle.toLowerCase().replace(/^@/, ''))));
 
     if (uniqueHandles.length === 0) {
-      console.log('[X-Poller] Cycle tick (15s): activeUniqueHandles=0 (nothing subscribed)');
+      console.log('[X-Poller] Cycle tick (10s): activeUniqueHandles=0 (nothing subscribed)');
       isPollingActive = false;
       return;
     }
@@ -439,7 +449,7 @@ export async function pollXHandles() {
       batches.push(uniqueHandles.slice(i, i + POLL_BATCH_SIZE));
     }
 
-    console.log(`[X-Poller] Cycle tick (15s, tick #${tick}): activeUniqueHandles=${uniqueHandles.length}, batches=${batches.length}`);
+    console.log(`[X-Poller] Cycle tick (10s, tick #${tick}): activeUniqueHandles=${uniqueHandles.length}, batches=${batches.length}`);
 
     for (const batch of batches) {
       await Promise.allSettled(
@@ -458,10 +468,18 @@ export async function pollXHandles() {
           const rotateBy = (handle.length + tick + foundHandleOffset(handle)) % mirrorHosts.length;
           const rotatedHosts = [...mirrorHosts.slice(rotateBy), ...mirrorHosts.slice(0, rotateBy)];
           const liveHosts = rotatedHosts.filter(h => !isMirrorCoolingDown(h));
-          // If every mirror is cooling down, probe a single rotated host so recovery is still detected.
-          const attemptHosts = liveHosts.length > 0 ? liveHosts : [rotatedHosts[0]];
+          // During full-mirror cooldown, bypass RSS entirely (0ms) and go straight to jina.
+          // Only one single global recovery probe is allowed every 5 minutes across the poller.
+          let attemptHosts: string[] = liveHosts;
           if (liveHosts.length === 0) {
-            console.log(`[X-Poller] All RSS mirrors cooling down — probing @${attemptHosts[0]} only before jina fallback`);
+            const now = Date.now();
+            if (now - lastGlobalRssProbeAt >= GLOBAL_RSS_PROBE_INTERVAL_MS) {
+              lastGlobalRssProbeAt = now;
+              attemptHosts = [rotatedHosts[0]];
+              console.log(`[X-Poller] All RSS mirrors cooling down — single global recovery probe @${attemptHosts[0]} (next in 5m)`);
+            } else {
+              console.log(`[X-Poller] All RSS mirrors cooling down — bypassing RSS (0ms), routing directly to r.jina.ai for @${handle}`);
+            }
           }
 
           for (const rssHost of attemptHosts) {
@@ -754,6 +772,12 @@ export async function pollXHandles() {
           const handleUsers = handleSubs.map(s => s.user);
 
           for (const code of foundCodes) {
+            const memoryKey = `code:${handle}:${code}`;
+            if (memorySeenCache.has(memoryKey)) {
+              console.log(`[X-Poller] Skipping ${code} for @${handle}: memory cache hit (0ms)`);
+              continue;
+            }
+
             console.log(`[X-Poller] Code ${code} from @${handle} matched ${handleUsers.length} active subscriber(s)`);
             if (handleUsers.length === 0) {
               console.log(`[X-Poller] No active subscribers found for handle @${handle} (normalized: ${normalizedHandle}). Eligible handles in memory: ${eligibleSubs.map(s => s.xHandle).join(', ')}`);
@@ -763,9 +787,11 @@ export async function pollXHandles() {
             const globalDedupKey = `seen:code:${code}`;
             const isNewGlobal = await redis.set(globalDedupKey, '1', 'EX', 86400, 'NX');
             if (!isNewGlobal) {
+              memorySeenCache.set(memoryKey, Date.now());
               console.log(`[X-Poller] Skipping ${code} for @${handle}: already processed (seen in Redis)`);
               continue;
             }
+            memorySeenCache.set(memoryKey, Date.now());
 
             // Pre-fetch the slip ONCE so all subscriber jobs skip /orders/share/<code>.
             // The slip is stored ONCE in Redis (short TTL) — never duplicated across job payloads,
@@ -833,7 +859,7 @@ export async function pollXHandles() {
       );
     }
   } catch (err: any) {
-    console.error('[X-Poller] Error in 15s unified poll cycle:', err.message);
+    console.error('[X-Poller] Error in 10s unified poll cycle:', err.message);
   } finally {
     isPollingActive = false;
   }

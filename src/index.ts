@@ -3,7 +3,7 @@ import cors from 'cors';
 import { CONFIG, prisma } from './config.js';
 import { setupBot } from './bot.js';
 import { paystackService } from './services/paystackService.js';
-import { setupWorker, pollXHandles, pollPendingDeposits, startBackgroundWorkers } from './worker.js';
+import { setupWorker, pollXHandles, pollPendingDeposits, startBackgroundWorkers, memorySeenCache, pruneMemorySeenCache } from './worker.js';
 
 const app = express();
 app.use(cors());
@@ -26,9 +26,15 @@ const worker = setupWorker(bot);
 startBackgroundWorkers(bot);
 console.log('[Worker] BullMQ worker & background keep-alive/settlement workers initialized');
 
-// Unified X poller: every unique subscribed handle every 15 seconds (6-way parallel batches)
-setInterval(pollXHandles, 15 * 1000);
-console.log('[X-Poller] Unified 15s parallel poller armed for all active handles');
+// Unified X poller: every unique subscribed handle every 10 seconds (6-way parallel batches)
+setInterval(pollXHandles, 10 * 1000);
+console.log('[X-Poller] Unified 10s parallel poller armed for all active handles');
+
+// Keep the RAM fast-path bounded without touching Redis/DB: drop codes older than 24h.
+setInterval(() => {
+  pruneMemorySeenCache();
+  console.log(`[X-Poller] Pruned memorySeenCache -> ${memorySeenCache.size} cached code(s)`);
+}, 10 * 60 * 1000);
 
 // Schedule Polling every 20 seconds for pending Paystack deposits
 setInterval(() => pollPendingDeposits(bot), 20 * 1000);
