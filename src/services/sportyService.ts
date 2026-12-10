@@ -1081,6 +1081,10 @@ export class SportyBetAPI {
         }
 
         body.ticket.selections = validSelections;
+        (body as any).shareCode = undefined;
+        (body.ticket as any).shareCode = undefined;
+        delete (body as any).shareCode;
+        delete (body.ticket as any).shareCode;
         const numValid = validSelections.length;
 
         if (numValid === 1) {
